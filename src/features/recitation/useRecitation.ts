@@ -29,6 +29,7 @@ export function useRecitation(
   const [message, setMessage] = useState<string | null>(null);
   const [report, setReport] = useState<ScoringReportData | null>(null);
   const [scoring, setScoring] = useState(false);
+  const [progress, setProgress] = useState<string | null>(null);
 
   useEffect(() => {
     service
@@ -58,13 +59,19 @@ export function useRecitation(
       // at once, then score with the loader visible while the UI stays live.
       setStatus('idle');
       setScoring(true);
+      setProgress(null);
       setMessage(null);
-      reportFromTake(payload, ayah)
+      reportFromTake(payload, ayah, p =>
+        setProgress(`${p.phase === 'sites' ? 'site' : 'word'} ${p.done}/${p.total}`),
+      )
         .then(next => setReport(next))
         .catch(error =>
           setMessage(error instanceof Error ? error.message : String(error)),
         )
-        .finally(() => setScoring(false));
+        .finally(() => {
+          setScoring(false);
+          setProgress(null);
+        });
     });
   }, [service, ayah]);
 
@@ -116,5 +123,5 @@ export function useRecitation(
     }
   }, [service]);
 
-  return { status, take, message, report, scoring, start, stop, playSample };
+  return { status, take, message, report, scoring, progress, start, stop, playSample };
 }

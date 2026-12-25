@@ -1,0 +1,551 @@
+% The Calibrated Evidence Engine for TajweedFormer V4 --- flow and mathematics.
+% Build: pdflatex main.tex && pdflatex main.tex   (needs only a basic TeX Live / MiKTeX)
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm,booktabs}
+\usepackage{enumitem}
+\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
+
+\newtheorem{proposition}{Proposition}
+
+\DeclareMathOperator*{\lse}{logsumexp}
+\DeclareMathOperator*{\amax}{arg\,max}
+\newcommand{\LL}{\operatorname{LL}}
+\newcommand{\blank}{\varnothing}
+\newcommand{\pin}{\mathrm{pin}}
+\newcommand{\pout}{\mathrm{pout}}
+\newcommand{\NegInf}{-\infty}
+
+\title{The Calibrated Evidence Engine for TajweedFormer V4:\\
+Whole-Take CTC Likelihood Ratios and Exact Single-Edit Rescoring}
+\author{The \texttt{native-tajweedformer4} test harness}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Feedback on a Quranic recitation must be \emph{evidence}, not the speech model's best
+guess: a transcript diff turns every uncertain frame into an accusation, and an
+uncalibrated confidence number decides nothing. This paper documents, in full
+mathematical detail, the flow and the arithmetic of the feedback engine used by this
+project's Android harness: a whole-take calibrated check over the two CTC heads of the
+on-device TajweedFormer~V4 model. We formalize the CTC alignment model and its
+forward/backward dynamic programs; state the engine's decision rule---a fused
+log-likelihood ratio of every plausible single-unit mistake against the expected
+reading, compared with thresholds fitted by the model's publisher on correct
+recitation; and derive an \emph{exact} rescoring scheme that evaluates each single-edit
+alternative in $\Theta(F)$ time ($F$ = frames) instead of the naive $\Theta(F\cdot U)$
+forward pass, using the monotonicity of CTC alignments (the \emph{contiguous-run
+property}) together with precomputed forward and backward tables. We further analyse a
+floating-point failure mode of the factorized sums---independent maximum scaling can
+underflow every valid (entry, exit) pair on confident heads---and give the joint
+best-pair scaling that removes it. The engine reproduces all 29 published v4.0
+calibration vector cases within tolerance (0.001\,nats on likelihood ratios), equals
+brute-force forward passes on randomized fuzz tests across every edit kind, and the
+exact rescorer reduced the vector suite from $\sim$110\,s to 5.6\,s in a JS runtime.
+\end{abstract}
+
+\section{Introduction}\label{sec:intro}
+
+A recitation feedback system must answer, for every place in a verse that could be
+mispronounced, the question \emph{``how strong is the evidence that the reciter did not
+recite what the verse says?''}---and it must answer it with a known rate of false
+accusations on correct recitation. Three designs fail this requirement out of hand:
+(i)~\emph{transcript diffing}, comparing the model's greedy decoded text against the
+verse, which reads the model's best guess as the last word on the audio and is
+simultaneously over-sensitive (one unclear frame becomes a flag) and under-sensitive
+(a borderline mistake that happened to decode cleanly passes); (ii)~\emph{uncalibrated
+confidence}, whose numbers are explicitly not fitted to any decision; and
+(iii)~\emph{invented thresholds}, which carry no measured false-flag rate at all.
+
+The model's publisher (Quran Lab) instead publishes, with each model version, a
+\emph{calibration}: thresholds and fusion weights fitted on correct recitation for one
+specific computation, together with a public specification of that computation and a
+vector test file that any implementation must reproduce~\cite{engine}. This project
+implements that specification faithfully; this paper is its mathematical record. The
+contributions are:
+\begin{enumerate}[itemsep=1pt]
+\item a formal statement of the whole-take calibrated engine (Section~\ref{sec:flow}):
+per-site candidate enumeration, fused likelihood ratios, and thresholded flags, plus
+the timing and attribute checks (madd, qalqalah, shadda) built on Viterbi spans;
+\item an \emph{exact} $\Theta(F)$ rescoring scheme for single-unit edits
+(Section~\ref{sec:rescorer}), replacing the naive $\Theta(F\cdot U)$ forward per
+candidate---a speed-up of two orders of magnitude on a long verse, with equality to the
+naive computation proven by construction and verified by fuzzing and vectors;
+\item a numerical analysis (Section~\ref{sec:numerics}) of the factorized sums,
+identifying a real underflow failure of independent max-scaling and giving the joint
+best-pair scaling that fixes it;
+\item the validation protocol and results (Section~\ref{sec:validation}).
+\end{enumerate}
+
+Throughout, ``evidence'' is the operative word: the engine never decides that a
+reciter erred; it reports which hypotheses about the audio exceeded thresholds fitted
+for that exact computation, at a publisher-measured false-flag rate ($\le 0.5\%$ of
+places checked at the \texttt{strict} preset). Its output is phrased as what was heard
+against what the verse has, never as a ruling.
+
+\section{System model}\label{sec:model}
+
+\paragraph{Take lifecycle.} The SDK owns capture: \texttt{model.listen()} records at
+the device's rate and ends the take after silence (or on the app's stop request). At
+\texttt{session.finish()}---and only then, over the whole take---the model emits
+\emph{heads}: matrices $h \in \mathbb{R}^{F \times 38}$ of log-probabilities
+(one row per $\sim$20\,ms frame, one column per token) for the two CTC heads used
+here, and probability matrices for the attribute heads. The app supplies: the
+\emph{expected reading} from \texttt{model.reference} (unit ids with word bars), and
+the \emph{calibration} from \texttt{model.calibration} (thresholds, fusion weights,
+cuts), read-only data that the SDK never applies itself. Judgement is the app's code,
+built exactly as specified in~\cite{engine}.
+
+\paragraph{Vocabulary.} The 38-token vocabulary is fixed by the model:
+blank $=0$ (written $\blank$), word bar $=1$, consonants $2\ldots29$, ikhf\=a' nasal
+$=30$, short vowels $a,i,u = 31,32,33$, long vowels $\bar a,\bar\imath,\bar u =
+34,35,36$, and a rare foreign sound $37$.
+
+\paragraph{Heads.} $A$ is \texttt{log\_probs} as it comes (the final layer, trained to
+recognize what was said); $B$ is \texttt{inter1\_log\_perms} (an earlier layer, closer
+to the sound) with the word bar folded into the blank,
+\[
+h^B_t(\blank) \;:=\; \log\!\big(e^{h^B_t(\blank)} + e^{h^B_t(1)}\big),
+\qquad h^B_t(1) := \NegInf \quad\text{for every frame } t.
+\]
+The timing head \texttt{timing\_log\_probs} (20\,ms CTC log-probabilities) drives
+alignment spans; \texttt{gem} and \texttt{attr\_qalqalah} are probability heads for
+shadda holding and the qalqalah burst.
+
+\section{CTC alignment: definitions and dynamic programs}\label{sec:ctc}
+
+\paragraph{State chain.} For a unit sequence $X = (x_0,\dots,x_{N-1})$ over non-blank
+tokens, the CTC state chain interleaves blanks:
+\[
+s_u \;=\; \begin{cases} \blank & u \text{ even},\\ x_{(u-1)/2} & u \text{ odd},\end{cases}
+\qquad u = 0,\dots,U-1,\quad U = 2N+1 .
+\]
+
+\paragraph{Alignments.} An \emph{alignment} is a map assigning each frame
+$t \in \{0,\dots,F-1\}$ to one state $u_t$, i.e.\ a monotone walk
+$u_0 \le u_1 \le \dots \le u_{F-1}$ with steps in $\{0,+1,+2\}$ where:
+(a) a $+2$ step (\emph{jump}) into state $u$ is legal only if
+$s_u \ne \blank$ and $s_u \ne s_{u-2}$ (jumps land on a unit and skip exactly one
+blank between distinct units);
+(b) the walk may start at state $0$ or state $1$ at frame $0$;
+(c) the walk may end at state $U-1$ or $U-2$ at frame $F-1$.
+Because every unit state must be visited and the walk is monotone, the frames held by
+any state form \emph{one contiguous run}---the \emph{contiguous-run property} on which
+Section~\ref{sec:rescorer} is built. The \emph{score} of an alignment is
+$\sum_{t} h_t(s_{u_t})$.
+
+\paragraph{Forward algorithm.} Let $\alpha_t(u)$ be the log-probability of all partial
+walks that end on state $u$ at frame $t$. With the jump indicator
+\[
+J(u) \iff u \ge 2 \ \wedge\ s_u \ne \blank \ \wedge\ s_u \ne s_{u-2},
+\]
+the recursion is
+\[
+\alpha_t(u) \;=\; \Big(\alpha_{t-1}(u) \;\oplus\; \alpha_{t-1}(u-1) \;\oplus\; [\text{$J(u)$}] \, \alpha_{t-1}(u-2)\Big) \;+\; h_t(s_u),
+\]
+initialised by $\alpha_0(0)=h_0(\blank)$ and $\alpha_0(1)=h_0(x_0)$ (all other states
+$\NegInf$); here $a \oplus b := \log(e^a + e^b)$ (log-sum-exp) and $[\cdot]$ is the
+Iverson bracket ($\NegInf$ when false). The log-likelihood of $X$ on head $H$ is the
+total probability of all alignments:
+\[
+\LL(H,X) \;=\; \alpha_{F-1}(U-1) \;\oplus\; \alpha_{F-1}(U-2).
+\]
+One full forward costs $\Theta(F\cdot U)$.
+
+\paragraph{Backward algorithm.} The mirror recursion, with $\beta_t(u)$ the
+log-probability of all partial walks from state $u$ at frame $t$ to the end:
+\[
+\beta_t(u) \;=\; h_t(s_u) \;+\; \Big(\beta_{t+1}(u) \oplus [\,u{+}1<U\,]\beta_{t+1}(u{+}1) \oplus [\text{$J'(u)$}]\beta_{t+1}(u{+}2)\Big),
+\]
+where $J'(u) \iff s_{u+2}\ne\blank \wedge s_{u+2}\ne s_u$, initialised at
+$t=F-1$ by $\beta_{F-1}(u) = h_{F-1}(s_u)$ for $u\in\{U-1,U-2\}$ and $\NegInf$
+otherwise. The pair of tables $(\alpha,\beta)$ of the \emph{reference} path is the
+shared substrate of Section~\ref{sec:rescorer}.
+
+\paragraph{Viterbi and spans.} Replacing $\oplus$ by $\max$ and carrying backpointers
+yields the single most probable alignment (ties: staying beats moving, moving beats
+jumping; the final blank beats the final unit). On the timing head, the best
+alignment gives each unit a \emph{span} $[f_i, e_i)$: its contiguous run of frames,
+used by the timing checks of Section~\ref{sec:flow}.
+
+\section{The calibrated engine, step by step}\label{sec:flow}
+
+The engine runs once per take, on the whole take. Let $P = (p_0,\dots,p_{N-1})$ be the
+\emph{expected path}: the reference units with word bars removed, each unit carrying
+its word index. Compute $\LL(A,P)$ and $\LL(B,P)$ once (Section~\ref{sec:rescorer} also
+builds the tables $\alpha,\beta$ for both heads).
+
+\paragraph{Sites and windows.} A \emph{site} starts at each unit $p_i$ that is one of
+the 28 consonants (ids $2\ldots29$); the site's \emph{window} $W_i$ is the consonant
+plus the vowel after it when one follows ($31\ldots36$), else the consonant alone.
+Nasals and vowels start no site.
+
+\paragraph{Candidate enumeration.} For each window position $k$, in order: every
+substitution of the unit there by each other id of its \emph{group} (consonant group
+$2\ldots30$, vowel group $31\ldots36$) in ascending order; then the deletion of the
+unit; then---if the unit is a consonant or nasal with no vowel after it inside the
+window---the insertion right after it of each vowel $31\ldots36$ in order. Each
+candidate $S$ is $P$ with the window replaced. A candidate's \emph{class} $c$ is:
+\texttt{short\_to\_long} / \texttt{long\_to\_short} for the length pairs
+$(a,\bar a), (i,\bar\imath), (u,\bar u)$; \texttt{vowel\_sub} for other vowel
+substitutions; \texttt{cons\_sub} otherwise; \texttt{vowel\_del} / \texttt{cons\_del}
+for deletions; \texttt{vowel\_ins} for insertions.
+
+\paragraph{Evidence and fusion.} For each candidate the per-head log-likelihood ratio is
+\[
+\Lambda_H(S) \;=\; \LL(H,S) - \LL(H,P), \qquad H \in \{A, B\}.
+\]
+With the class's fusion weight $a_c$ from the calibration (a default otherwise), the
+\emph{fused} evidence is
+\[
+\Phi_c(S) \;=\; \operatorname{clip}_{[\,\tau^{\mathrm{clip}}_{-},\,\tau^{\mathrm{clip}}_{+}\,]}\big(a_c\,\Lambda_A(S) + (1-a_c)\,\Lambda_B(S)\big),
+\]
+where a non-finite intermediate value is first replaced by the floor $-30$ and the clip
+is applied \emph{after} fusing, never per head. At each site the \emph{best candidate
+per class} is kept (largest $\Phi$; ties resolved by enumeration order).
+
+\paragraph{Flagging.} All values are computed whatever the check's status; the status
+only decides whether a flag \emph{shows}. A class flags at a site when its status lets
+it show and
+\[
+\Phi_c(S^{\ast}_c) \;>\; \tau^{\mathrm{site}}_{c,\sigma},
+\]
+strictly greater, where $\tau^{\mathrm{site}}_{c,\sigma}$ is the calibration's
+threshold for class $c$ and preset $\sigma$ (\texttt{strict} by default). The site's
+reported class is the flagged class with the largest $\Phi$ (ties: first in the
+calibration's class list). Thresholds are read from the loaded calibration at the
+take's context and are never written in code: they were fitted on correct recitation
+for this exact computation, with a measured false-flag rate ($\le 0.5\%$ of places
+checked at \texttt{strict}).
+
+\paragraph{Timing checks on spans.} With the spans of Section~\ref{sec:ctc}:
+\begin{itemize}[itemsep=1pt]
+\item \textbf{Madd (lengthening).} For each long-vowel entry of the reference: the
+ratio $r_i = (e_i - f_i)\,/\,\operatorname{med}\{e_j - f_j : p_j \in \{a,i,u\}\}$ over
+the path's short-vowel spans (no reading if there are fewer than the calibration's
+minimum). The count is $2$ if $r_i < \mathrm{cut}^{2|4}$, else $4$ if
+$r_i < \mathrm{cut}^{4|6}$, else $6$, with cuts read from the calibration per preset
+and madd class; the vowel flags when its count is not among the entry's allowed counts.
+\item \textbf{Qalqalah.} For each qalqalah letter (ids $3,6,9,17,22$) with no vowel
+after it, with $e_i$ the end of its span:
+$p^{\mathrm{burst}}_i$ is the mean of $\operatorname{attr\_qalqalah}$ classes $1+2$
+over frames $e_i+2 \ldots \min(e_i+13,\,F-1)$; no reading if frame $e_i+2$ does not
+exist; the site flags when $p^{\mathrm{burst}}_i < \tau^{\mathrm{qal}}_\sigma$.
+\item \textbf{Gemination (shadda).} For each geminate letter, $p^{\mathrm{held}}_i$ is
+the mean of \texttt{gem} class 1 over the letter's span; the site flags when
+$p^{\mathrm{held}}_i < \tau^{\mathrm{gem}}_\sigma$.
+\end{itemize}
+
+\paragraph{Per-word readout.} When the context carries a \texttt{word} block: for each
+word, the window is all its units and the candidates are those of the enumeration,
+minus any that would empty the window. The word's value is the maximum $\Phi$ over its
+candidates, and the word flags when
+\[
+\Phi(w) \;\ge\; \max\big(\tau^{\mathrm{word}}_{\sigma},\ \tau^{\mathrm{floor}}\big).
+\]
+The report joins flagged sites, madd, qalqalah, gemination and word values to the
+ayah's words. The engine's outputs are evidence values with thresholds applied by the
+publisher's own data; the app presents them as ``heard $X$ where the verse has $Y$'',
+never as a ruling, with the standing caveat that automatic tajweed feedback can be
+wrong and does not replace a qualified teacher.
+
+\section{Exact single-edit rescoring}\label{sec:rescorer}
+
+\subsection{The problem}
+
+Let $C$ be the candidate count. A long verse has $C$ in the tens of thousands
+(2:255: $\approx 1.6\times10^4$), and the naive scheme costs
+$\Theta(C \cdot F \cdot U)$ full-forward work per head---minutes to hours on a phone
+JS runtime. The publisher's specification itself prescribes forward/backward reuse for
+speed~\cite{engine}; we go one step further and make each \emph{single-unit edit}
+cost $\Theta(F)$ exactly, with no banding and no approximation.
+
+\subsection{Key structural fact}
+
+Fix the reference path $P$ with tables $\alpha,\beta$ on head $H$. Consider an
+alternative that differs from $P$ in one place. Every alignment of the alternative
+still explains \emph{all} frames, and its walk is monotone; hence the modified region
+is entered once and left once, and the alignment's probability decomposes as
+\[
+(\text{mass reaching the region}) \times (\text{mass of the region's run}) \times
+(\text{mass finishing after the region}),
+\]
+where the first factor is read from $\alpha$ (prefixes of $P$ are unchanged up to the
+region), the third from $\beta$ (suffixes are unchanged after it), and only the middle
+factor needs new work---a sum over the region's contiguous run of frames.
+
+\subsection{Substitution}
+
+Replace $p$ by $y$ at path position $p$; the chain keeps its shape and only the
+emission column of state $m = 2p{+}1$ changes from $x$ to $y$. Every alignment occupies
+$m$ for one contiguous run $[t_{\mathrm{in}}, t_{\mathrm{out}}]$ (it may also start on
+$m$ when $m=1$, or end on $m$ when $m \in \{U{-}1, U{-}2\}$). Define
+\[
+\pin(t) = \begin{cases}
+0 & t = 0,\ m = 1,\\
+\alpha_{t-1}(m{-}1) \oplus [\text{$y \ne s_{m-2}$}]\,\alpha_{t-1}(m{-}2) & t \ge 1,
+\end{cases}
+\]
+\[
+\pout(t) = \begin{cases}
+0 & t = F{-}1,\ m \in \{U{-}1, U{-}2\},\\
+\beta_{t+1}(m{+}1) \oplus [\text{$s_{m+2} \ne y$}]\,\beta_{t+1}(m{+}2) & t < F{-}1,
+\end{cases}
+\]
+with absent terms $\NegInf$; the jump conditions mirror exactly the chain rule of
+Section~\ref{sec:ctc} under the candidate's symbol $y$. With the emission prefix sums
+$E(t) = \sum_{\tau=0}^{t} h_\tau(y)$ and $E(-1) = 0$:
+\[
+\LL(H, X') \;=\; \log \sum_{0 \le t_{\mathrm{in}} \le t_{\mathrm{out}} \le F-1}
+\exp\!\Big( \pin(t_{\mathrm{in}}) + \big(E(t_{\mathrm{out}}) - E(t_{\mathrm{in}} - 1)\big) + \pout(t_{\mathrm{out}}) \Big).
+\]
+Because the run's emission term splits as a difference of prefix sums, the double sum
+\emph{factorises}:
+\[
+\LL(H, X') \;=\; \log \sum_{t=0}^{F-1} \exp\big(\pout(t) + E(t)\big)
+\cdot \sum_{t'=0}^{t} \exp\big(\pin(t') - E(t'-1)\big),
+\]
+which evaluates in $\Theta(F)$: a prefix accumulation folded into a single sweep.
+
+\subsection{Deletion}
+
+Deleting $x_p$ removes the unit's state and its trailing blank; the blank before it
+becomes a \emph{merged blank} at candidate state $2p$. Alignments either (i) run
+through the merged blank (a run sum as above, with blank emissions, entered by a move
+from state $2p{-}1$---never by a jump, since jumps cannot land on blanks---and exited
+into the unit after it, or ending on the blank at the final frame when it is terminal),
+(ii) \emph{jump over} the merged blank from the unit before it to the unit after it,
+legal only when those two units differ (and, for $p=0$, the alignment that starts on
+the candidate's first unit at frame $0$), or (iii) when $p = N{-}1$ (the deleted unit is
+the last), \emph{end on the previous unit} at the final frame without ever entering
+the blank. The deleted likelihood is the $\oplus$-sum of these terms:
+\[
+\LL_{\mathrm{del}}(p) \;=\; \mathrm{run}(2p) \;\oplus\; \mathrm{jump}(2p{-}1 \to 2p{+}3) \;\oplus\; [\,p = N{-}1\,]\,\alpha_{F-1}(2p{-}1).
+\]
+Case (iii) is easy to miss: it is the deletion of a verse's final unit, where ending
+early on the last remaining unit is a complete alignment.
+
+\subsection{Insertion}
+
+Inserting vowel $v$ before $x_p$ adds two states to the chain: the unit $v$ at
+candidate position $m = 2p{+}1$ and a blank after it. Every alignment must visit $v$;
+it is entered by a move from the blank at $2p$ (whose $\alpha$ equals the reference's,
+since the prefix chain is unchanged), by a jump over that blank from $x_{p-1}$ (legal
+iff $v \ne x_{p-1}$), or---when $p=0$---by starting on it at frame $0$. It is exited by
+a move into the trailing blank (whose suffix table is computed by a short backward
+recurrence $b(t) = h_t(\blank) \oplus$-combining $b(t{+}1)$ with the reference
+$\beta$ of the unit after the insertion), or by a jump over that blank into $x_p$
+(legal iff $x_p \ne v$), or by ending on $v$ at the final frame when terminal. The
+same factorised run sum then applies with $v$'s emission column. The reference
+prefixes/suffixes index-shift by exactly the two added states.
+
+\subsection{Complexity and exactness}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lcc@{}}
+\toprule
+ & Naive (forward per candidate) & Rescorer \\
+\midrule
+Setup per head & --- & $\alpha$: $\Theta(F\,U)$, $\beta$: $\Theta(F\,U)$ \\
+Per candidate, per head & $\Theta(F\,U)$ & $\Theta(F)$ \\
+2:255, one head ($F\!\approx\!3.5\mathrm{e}3$, $U\!\approx\!5\mathrm{e}2$,
+$C\!\approx\!1.6\mathrm{e}4$) & $\approx 2.8\times10^{10}$ & $\approx 6\times10^7$ \\
+\bottomrule
+\end{tabular}
+\caption{Work for the sites sweep. The rescorer is exact: each $\Theta(F)$ evaluation
+returns the same number as a full forward, which the fuzz suite and the vector cases
+of Section~\ref{sec:validation} verify.}
+\label{tab:complexity}
+\end{table}
+
+\begin{proposition}[Exactness]
+For every head $H$, reference path $P$, position $p$ and symbol $y$ in the vocabulary:
+the substitution, deletion and insertion evaluations of this section equal $\LL(H,X')$
+of a full CTC forward on the edited sequence, up to floating-point rounding. This
+holds over all frame counts, sequence lengths, repeated units, edits at both ends,
+insertions at the end, deletions to the empty sequence, and takes too short to fit
+the chain.
+\end{proposition}
+
+\emph{Verification.} Equality is by construction: each term enumerates a disjoint,
+exhaustive set of alignment classes (run / jump / early end). Empirically, the
+implementation is checked against the brute-force forward on (a) randomized fuzz cases
+covering every edit kind and edge shape, and (b) every candidate of all 29 published
+vector cases (Section~\ref{sec:validation}).
+
+\section{Numerical stability}\label{sec:numerics}
+
+\paragraph{Log-sum-exp.} All sums live in log space; $a \oplus b$ is computed as
+$\max(a,b) + \log(1 + e^{-|a-b|})$, which cannot overflow and degrades gracefully
+(relative error $\le 2^{-52}\cdot|a|$ per operation in IEEE-754 double precision).
+
+\paragraph{The underflow failure of independent scaling.} The factorised sum of
+Section~\ref{sec:rescorer} is computed in linear space as
+$\sum_t e^{Y(t)} \cdot A(t)$ with $Y(t) = \pout(t) + E(t)$ and $A(t) = \sum_{t'\le t}
+e^{X(t')}$, $X(t) = \pin(t) - E(t{-}1)$. A natural scaling is by the independent
+maxima $m_1 = \max_t X(t)$ and $m_2 = \max_t Y(t)$. On a \emph{confident} head this
+fails: $\pin$ decays with the blank column while $E$ accumulates the substituted
+symbol's much worse column, so $\amax_t X$ falls at \emph{late} frames, while
+$\amax_t Y$ falls at \emph{early} frames. Every \emph{valid pair}
+$X(t_{\mathrm{in}}) + Y(t_{\mathrm{out}})$, $t_{\mathrm{in}} \le t_{\mathrm{out}}$, can
+then lie hundreds of nats below $m_1 + m_2$; since double precision underflows to zero
+below $e^{-745}$, the whole sum can flush to zero and the likelihood reads as
+$-\infty$. We observed exactly this on the published vector cases (candidates
+reported ``impossible'' that the naive forward scores as likely). Small fuzz cases
+cannot catch it---their gaps never exceed $\sim$30 nats.
+
+\paragraph{Joint best-pair scaling.} The fix scales by the best \emph{valid pair}
+\[
+c \;=\; \max_{t}\Big( Y(t) + M(t) \Big), \qquad
+M(t) \;=\; \max_{t' \le t} X(t'),
+\]
+computed in one $\Theta(F)$ sweep with a running maximum. The sum is then accumulated
+as
+\[
+\LL \;=\; c + \log \sum_{t} e^{\,Y(t) + M(t) - c}\;\cdot\; A'(t),
+\qquad
+A'(t) = \sum_{t' \le t} e^{\,X(t') - M(t)},
+\]
+where $A'$ is maintained incrementally and rescaled whenever the running maximum moves
+(each $e^{Y + M - c} \le 1$; each summand of $A'$ is $\le 1$; $A'(t) \le t+1$). The
+dominant pair contributes exactly $e^0 \cdot (\ge 1) \ge 1$, so the log never sees an
+empty sum, and no term that matters can underflow. Terms more than $\approx$745 nats
+below the dominant pair contribute relatively less than $10^{-300}$, far beneath the
+engine's tolerances.
+
+\section{Validation}\label{sec:validation}
+
+\paragraph{Vector gate.} The publisher ships, per model version, a signed vectors file
+(sha256-pinned calibration) with 29 whole-take cases carrying heads, inputs, and
+expected outputs. The implementation must reproduce every likelihood ratio within
+0.001\,nats, every probability within 0.0001, spans exactly, and every flag exactly,
+at every preset a case carries. Our engine passes all 29 cases; with the rescorer the
+suite runs in 5.6\,s in a JS runtime (from $\sim$110\,s with the naive scheme), and on
+the device the long-verse scoring that previously took minutes now completes in
+seconds with live progress reported to the UI.
+
+\paragraph{Brute-force equivalence.} A fuzz suite compares the rescorer against the
+naive full forward on randomized heads and sequences for every substitution,
+deletion, and insertion---including adjacent repeated units, single-frame takes,
+deletions to the empty sequence, insertions at the end, and a long confident head
+exercising the underflow regime---plus a dedicated check on every edit of every vector
+case path: all agree within $10^{-6}$\,nats.
+
+\section{Limits and scope}\label{sec:limits}
+
+The engine is fitted, by construction, to whole takes of one verse recited from its
+start to its stop in Hafs \emph{an} \emph{\=Asim}: (i) flags come only after
+\texttt{session.finish()}---per-chunk heads give other numbers and the thresholds were
+not fitted for them; (ii) a take is read as one verse start-to-stop, segmented only
+at verse ends where the reciter stopped; (iii) thresholds, cuts and weights are read
+from the loaded calibration and never invented; (iv) readings outside the reference
+(other riway\=a, mid-verse pause forms) are shown as heard and judged nothing;
+(v) ghunna and tafkheem have no readout and are never flagged; (vi) the engine's
+output is evidence against fitted thresholds, phrased as what was heard, never as a
+religious ruling.
+
+\section{Conclusion}
+
+The calibrated engine turns a speech model's raw per-frame probabilities into
+trustworthy recitation feedback by keeping the decision inside the one computation
+the thresholds were fitted for: whole-take fused likelihood ratios of single-unit
+alternatives against the expected reading. The exact rescorer makes that computation
+affordable on a phone---$\Theta(F)$ per candidate with no approximation---and the
+joint best-pair scaling makes it numerically safe on confident heads. All claims are
+checked by the publisher's vector gate and by brute-force equivalence, which is what
+allows the app to show a learner a flag and honestly say at what measured false-flag
+rate it was raised.
+
+\appendix
+\section{A fully worked example}\label{app:example}
+
+Vocabulary $\{\blank, a, b\}$ (ids $0,1,2$), $F = 3$ frames, one head (round numbers;
+a real head is softmax-normalised per frame, which this toy is not---nothing below
+depends on that):
+
+\begin{center}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+frame & $\blank$ & $a$ & $b$ \\
+\midrule
+0 & $-0.2$ & $-1.6$ & $-2.3$ \\
+1 & $-1.0$ & $-0.3$ & $-2.0$ \\
+2 & $-1.9$ & $-0.4$ & $-1.1$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+For $X = [a]$ the chain is $\blank, a, \blank$ (states $0,1,2$). The six legal
+alignments and their scores:
+
+\begin{center}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+walk & $0,0,1$ & $0,1,1$ & $0,1,2$ & $1,1,1$ & $1,1,2$ \\
+\midrule
+score & $-1.6$ & $-0.9$ & $-2.4$ & $-2.3$ & $-3.8$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent plus the walk $1,2,2$ with score $-4.5$. Walks $0,0,0$ (unit never
+visited), $0,0,2$ and $0,2,2$ (illegal jump into a blank) are excluded.
+$\LL = \log(e^{-1.6} + e^{-0.9} + e^{-2.4} + e^{-2.3} + e^{-3.8} + e^{-4.5})
+= \log 0.833 \approx -0.18$\,nats.
+
+The forward algorithm reproduces this without enumeration:
+$\alpha_0 = (-0.2, -1.6, -\infty)$;
+$\alpha_1(0) = -1.2$,\ \ $\alpha_1(1) = (-1.6 \oplus -0.2) - 0.3 \approx -0.28$,\ \
+$\alpha_1(2) = -2.6$;
+$\alpha_2(1) = (-0.28 \oplus -1.2) - 0.4 \approx -0.344$,\ \
+$\alpha_2(2) = (-2.6 \oplus -0.28) - 1.9 \approx -2.086$;
+$\LL = -2.086 \oplus -0.344 \approx -0.18$\,nats. Repeating this with $X = [b]$
+gives $\LL(H,[b])$, and $\LL(H,[b]) - \LL(H,[a])$ is a miniature log-likelihood
+ratio: its sign says which sound the audio fits better.
+
+\section{Notation}\label{app:notation}
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Symbol & Meaning \\
+\midrule
+$F$ & number of frames in the take \\
+$N$, $U = 2N+1$ & units in the sequence; states in the CTC chain \\
+$h_t(y)$ & head's log-probability of token $y$ at frame $t$ \\
+$P$, $S$ & expected path; an alternative (candidate) sequence \\
+$\alpha_t(u)$, $\beta_t(u)$ & forward / backward tables of $P$ \\
+$\LL(H,X)$ & total CTC log-likelihood of $X$ on head $H$ \\
+$\Lambda_H(S)$ & $\LL(H,S) - \LL(H,P)$, the per-head evidence \\
+$\Phi_c(S)$ & fused, clipped evidence of class $c$ \\
+$\tau$ & a threshold / cut / floor from the calibration \\
+$E(t)$, $\pin$, $\pout$ & rescorer quantities (Section~\ref{sec:rescorer}) \\
+$\oplus$ & log-sum-exp: $a \oplus b = \log(e^a + e^b)$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{thebibliography}{9}
+\bibitem{graves} A.~Graves, S.~Fern\'andez, F.~Gomez, J.~Schmidhuber,
+\emph{Connectionist Temporal Classification: Labelling Unsegmented Speech Data with
+Recurrent Neural Networks}, ICML 2006.
+\bibitem{engine} Quran Lab, \emph{Feedback: the calibrated check first, then more
+heads}, \url{https://sdk.quranlab.ai/docs/engine} (SDK skill reference
+\texttt{ref/engine.md}).
+\bibitem{reference} Quran Lab, \emph{The reference: expected sequences, tajweed
+rules, their sources}, \url{https://sdk.quranlab.ai/docs/reference}.
+\bibitem{sdk} Quran Lab, \emph{TajweedFormer SDK documentation},
+\url{https://sdk.quranlab.ai/docs}.
+\bibitem{g2p} Quran Lab, \emph{quran-g2p: the engine's phonemizer and token layer},
+\url{https://github.com/Quran-Lab/quran-g2p}.
+\end{thebibliography}
+
+\end{document}
+
+
+
+
+

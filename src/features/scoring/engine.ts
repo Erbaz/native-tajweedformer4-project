@@ -3,7 +3,14 @@
  * Pure TypeScript: no React, no SDK imports, no thresholds in code.
  * Thresholds, cuts and weights are read only from the loaded model's calibration.
  */
-import { ctcLogLikelihood, viterbiSpans, type HeadMatrix, type Span } from './ctc';
+import { viterbiSpans, type HeadMatrix, type Span } from './ctc';
+import {
+  buildRescorer,
+  deletionLL,
+  insertionLL,
+  substitutionLL,
+  type Rescorer,
+} from './rescore';
 
 export const BLANK = 0;
 export const WORD_BAR = 1;
@@ -39,6 +46,11 @@ type Candidate = {
   window: number[];
   cls: string;
   label: string;
+  /** Which single-unit edit this is, at `pos` inside the window. */
+  kind: 'sub' | 'del' | 'ins';
+  pos: number;
+  /** New symbol for a substitution, inserted vowel for an insertion. */
+  to?: number;
 };
 
 function classifySubstitution(from: number, to: number): string {
@@ -61,13 +73,15 @@ function candidates(window: readonly number[], allowEmpty: boolean): Candidate[]
       if (to === id) continue;
       const next = window.slice();
       next[pos] = to;
-      out.push({ window: next, cls: classifySubstitution(id, to), label: `sub${pos}` });
+      out.push({ window: next, cls: classifySubstitution(id, to), label: `sub${pos}`, kind: 'sub', pos, to });
     }
     if (allowEmpty || window.length > 1) {
       out.push({
         window: [...window.slice(0, pos), ...window.slice(pos + 1)],
         cls: isVowel(id) ? 'vowel_del' : 'cons_del',
         label: `del${pos}`,
+        kind: 'del',
+        pos,
       });
     }
     const hasVowelAfter = window.slice(pos + 1).some(isVowel);
@@ -77,11 +91,26 @@ function candidates(window: readonly number[], allowEmpty: boolean): Candidate[]
           window: [...window.slice(0, pos + 1), vowel, ...window.slice(pos + 1)],
           cls: 'vowel_ins',
           label: `ins${pos}`,
+          kind: 'ins',
+          pos,
+          to: vowel,
         });
       }
     }
   }
   return out;
+}
+
+/**
+ * Exact LL of one single-unit edit of the path via the head's rescorer:
+ * the same number ctcLogLikelihood would return for the edited sequence, in
+ * O(frames) instead of a full CTC forward.
+ */
+function candidateLL(res: Rescorer, cand: Candidate, base: number): number {
+  const at = base + cand.pos;
+  if (cand.kind === 'sub') return substitutionLL(res, at, cand.to!);
+  if (cand.kind === 'del') return deletionLL(res, at);
+  return insertionLL(res, at + 1, cand.to!);
 }
 
 /** Step 2: fold the word bar into blank on inter1_log_probs. */
@@ -123,7 +152,10 @@ function median(values: readonly number[]): number | null {
  * A generator: each `yield` falls between candidate CTC passes (the expensive
  * part), so `scoreTakeAsync` can keep the JS thread responsive while scoring.
  */
-export function* scoreTakeSteps(input: EngineInput): Generator<void, any, void> {
+/** Live progress of the async drain: which pass is running and how many remain. */
+export type ScoringProgress = { phase: 'sites' | 'words'; done: number; total: number };
+
+export function* scoreTakeSteps(input: EngineInput): Generator<ScoringProgress, any, void> {
   const { calibration, context, optIn = [] } = input;
   const ctx = calibration.contexts[context];
   if (!ctx) throw new Error(`No calibration for context ${context}`);
@@ -141,11 +173,15 @@ export function* scoreTakeSteps(input: EngineInput): Generator<void, any, void> 
   }
   const wordCount = pathWord.length > 0 ? pathWord[pathWord.length - 1] + 1 : 0;
 
-  // Step 2: heads.
+  // Step 2: heads. The forward/backward tables of the expected path are built
+  // once per head; every candidate edit is then scored exactly in O(frames)
+  // instead of one full O(frames x states) CTC forward per candidate.
   const A = input.heads.log_probs;
   const B = prepareInter1(input.heads.inter1_log_probs);
-  const llAP = ctcLogLikelihood(A, path, BLANK);
-  const llBP = ctcLogLikelihood(B, path, BLANK);
+  const rescorerA = buildRescorer(A, path, BLANK);
+  const rescorerB = buildRescorer(B, path, BLANK);
+  const llAP = rescorerA.ll;
+  const llBP = rescorerB.ll;
 
   // Step 3–9: sites, alternatives, fused LLR, best per class, flags.
   const evaluatedSites: any[] = [];
@@ -161,10 +197,9 @@ export function* scoreTakeSteps(input: EngineInput): Generator<void, any, void> 
     const seenOrder: string[] = [];
 
     for (const cand of candidates(window, true)) {
-      yield;
-      const alt = [...path.slice(0, i), ...cand.window, ...path.slice(i + windowLen)];
-      const llrA = ctcLogLikelihood(A, alt, BLANK) - llAP;
-      const llrB = ctcLogLikelihood(B, alt, BLANK) - llBP;
+      yield { phase: 'sites', done: i + 1, total: path.length };
+      const llrA = candidateLL(rescorerA, cand, i) - llAP;
+      const llrB = candidateLL(rescorerB, cand, i) - llBP;
       const a = fusion.a[cand.cls] ?? fusion.a.default;
       let fused = a * llrA + (1 - a) * llrB;
       if (!Number.isFinite(fused)) fused = -30;
@@ -326,10 +361,9 @@ export function* scoreTakeSteps(input: EngineInput): Generator<void, any, void> 
       let bestLabel = '';
       let bestCls = '';
       for (const cand of candidates(window, false)) {
-        yield;
-        const alt = [...path.slice(0, start), ...cand.window, ...path.slice(end + 1)];
-        const llrA = ctcLogLikelihood(A, alt, BLANK) - llAP;
-        const llrB = ctcLogLikelihood(B, alt, BLANK) - llBP;
+        yield { phase: 'words', done: w + 1, total: wordCount };
+        const llrA = candidateLL(rescorerA, cand, start) - llAP;
+        const llrB = candidateLL(rescorerB, cand, start) - llBP;
         const a = fusion.a[cand.cls] ?? fusion.a.default;
         let fused = a * llrA + (1 - a) * llrB;
         if (!Number.isFinite(fused)) fused = -30;
@@ -373,16 +407,28 @@ export function scoreTake(input: EngineInput): any {
 /** How much scoring work may run before the event loop gets a turn. */
 const YIELD_INTERVAL_MS = 16;
 
+/** How often the async drain reports progress to the UI. */
+const PROGRESS_INTERVAL_MS = 250;
+
 /**
  * Drains the steps while yielding to the event loop, so the UI, the Stop
  * button and Metro stay responsive while a long take is being scored.
+ * `onProgress` receives the current pass (sites or words) as it advances.
  */
-export async function scoreTakeAsync(input: EngineInput): Promise<any> {
+export async function scoreTakeAsync(
+  input: EngineInput,
+  onProgress?: (progress: ScoringProgress) => void,
+): Promise<any> {
   const steps = scoreTakeSteps(input);
   let lastYield = Date.now();
+  let lastProgressAt = 0;
   for (;;) {
     const step = steps.next();
     if (step.done) return step.value;
+    if (onProgress && Date.now() - lastProgressAt >= PROGRESS_INTERVAL_MS) {
+      lastProgressAt = Date.now();
+      onProgress(step.value);
+    }
     if (Date.now() - lastYield >= YIELD_INTERVAL_MS) {
       await new Promise<void>(resolve => {
         setTimeout(resolve, 0);

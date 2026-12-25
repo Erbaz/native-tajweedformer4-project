@@ -8,14 +8,19 @@ type ScoringReportProps = {
   report: ScoringReportData | null;
   scoring: boolean;
   status: RecitationStatus;
+  progress: string | null;
 };
 
-export function ScoringReport({ report, scoring, status }: ScoringReportProps) {
+export function ScoringReport({ report, scoring, status, progress }: ScoringReportProps) {
   if (status === 'listening') {
     return <Text style={styles.empty}>Report appears after the take.</Text>;
   }
   if (scoring) {
-    return <Text style={styles.empty}>Checking the take with the calibrated engine…</Text>;
+    return (
+      <Text style={styles.empty}>
+        {`Checking the take with the calibrated engine…${progress ? `\n${progress}` : ''}`}
+      </Text>
+    );
   }
   if (!report) {
     return <Text style={styles.empty}>No take scored yet.</Text>;

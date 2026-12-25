@@ -1,7 +1,7 @@
 /* eslint-disable no-bitwise */
 import { splitAyahWords } from '../recitation/ayahWords';
 import type { AyahRecord } from '../recitation/types';
-import { scoreTakeAsync } from './engine';
+import { scoreTakeAsync, type ScoringProgress } from './engine';
 import type { ScoringReportData, TakePayload, WordReportRow } from './types';
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -42,6 +42,7 @@ function arabicWords(ayah: AyahRecord): string[] {
 export async function reportFromTake(
   payload: TakePayload,
   ayah: AyahRecord,
+  onProgress?: (progress: ScoringProgress) => void,
 ): Promise<ScoringReportData> {
   const arabic = arabicWords(ayah);
   const rows: WordReportRow[] = arabic.map((word, wordIndex) => ({
@@ -100,18 +101,25 @@ export async function reportFromTake(
     }
   }
 
-  const result = await scoreTakeAsync({
-    heads,
-    calibration: JSON.parse(payload.calibration.json),
-    context: payload.context,
-    units: payload.units,
-    words: wordsWithBars,
-    lengthening,
-    geminate,
-    preset: 'strict',
-    optIn: [],
-    wordPreset: 'strict',
-  });
+  const startedAt = Date.now();
+  const result = await scoreTakeAsync(
+    {
+      heads,
+      calibration: JSON.parse(payload.calibration.json),
+      context: payload.context,
+      units: payload.units,
+      words: wordsWithBars,
+      lengthening,
+      geminate,
+      preset: 'strict',
+      optIn: [],
+      wordPreset: 'strict',
+    },
+    onProgress,
+  );
+  console.log(
+    `[scoring] ${(payload.units ?? []).length} units, ${heads.log_probs.frames} frames scored in ${Date.now() - startedAt} ms`,
+  );
 
   const names = payload.tokenNames;
   const nameOf = (id: number) => names[id] ?? String(id);

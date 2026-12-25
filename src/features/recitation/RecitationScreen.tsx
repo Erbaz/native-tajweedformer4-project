@@ -21,7 +21,7 @@ export function RecitationScreen() {
   const [selectedAyah, setSelectedAyah] = useState<AyahRecord>(
     () => findAyah(targetAyah.surah, targetAyah.ayah) ?? getDefaultAyah(),
   );
-  const { status, take, message, report, scoring, start, stop, playSample } =
+  const { status, take, message, report, scoring, progress, start, stop, playSample } =
     useRecitation(selectedAyah);
 
   const wordCount = splitAyahWords(selectedAyah.text).length;
@@ -68,7 +68,7 @@ export function RecitationScreen() {
       </Section>
 
       <Section title="Scoring report">
-        <ScoringReport report={report} scoring={scoring} status={status} />
+        <ScoringReport report={report} scoring={scoring} status={status} progress={progress} />
       </Section>
 
       {message ? <Text style={styles.notice}>{message}</Text> : null}
