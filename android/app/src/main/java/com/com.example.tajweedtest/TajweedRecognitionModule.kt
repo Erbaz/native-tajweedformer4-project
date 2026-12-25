@@ -36,6 +36,13 @@ class TajweedRecognitionModule(
 ) : ReactContextBaseJavaModule(reactContext) {
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+  /**
+   * Never cancelled: the SDK's `cancel()` can block on a wedged session, so every
+   * fire-and-forget cancel runs here — it must never hang the stop ladder, a
+   * Metro reload, or instance teardown.
+   */
+  private val ejectScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
   private var activeJob: Job? = null
   private var session: TajweedSession? = null
   private var finishedHeads: TajweedHeads? = null
@@ -132,11 +139,7 @@ class TajweedRecognitionModule(
             TAG,
             "finish() did not end the take within ${STOP_FINISH_TIMEOUT_MS} ms; cancelling it",
           )
-          try {
-            state.session.cancel()
-          } catch (error: Exception) {
-            Log.w(TAG, "Cancel after finish timeout: ${codeOf(error)}")
-          }
+          cancelSession(state.session)
         }
       } catch (error: Exception) {
         // The take may have ended by itself between the stop press and here.
@@ -145,11 +148,7 @@ class TajweedRecognitionModule(
       val toldJs = withTimeoutOrNull(STOP_EMIT_TIMEOUT_MS) { state.done.await() } ?: false
       if (!toldJs) {
         // Safety ejection: the collector never finished; force it out and say so.
-        try {
-          state.session.cancel()
-        } catch (error: Exception) {
-          Log.w(TAG, "Cancel stuck collector: ${codeOf(error)}")
-        }
+        cancelSession(state.session)
         activeJob?.cancel()
         if (activeTake === state) activeTake = null
         val diagnose = try {
@@ -513,12 +512,27 @@ class TajweedRecognitionModule(
     }
   }
 
+  /**
+   * `session.cancel()` on a wedged session can block; it always runs off the
+   * lifecycle scopes so no caller (stop ladder, reload, teardown) waits on it.
+   */
+  private fun cancelSession(session: TajweedSession) {
+    ejectScope.launch {
+      try {
+        session.cancel()
+      } catch (error: Exception) {
+        Log.w(TAG, "Cancel session: ${codeOf(error)}")
+      }
+    }
+  }
+
   override fun onCatalystInstanceDestroy() {
-    session?.cancel()
+    val stuckSession = session
     session = null
     activeTake = null
     activeJob?.cancel()
     scope.cancel()
+    if (stuckSession != null) cancelSession(stuckSession)
     super.onCatalystInstanceDestroy()
   }
 

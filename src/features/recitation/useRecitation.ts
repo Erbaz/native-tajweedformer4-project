@@ -14,6 +14,12 @@ import { withTimeout } from './withTimeout';
  */
 const STOP_ACK_TIMEOUT_MS = 20_000;
 
+/**
+ * Generous on purpose: a first run may wait on the microphone permission
+ * dialog, and a wedged session must not silently hang the Recite button.
+ */
+const START_ACK_TIMEOUT_MS = 30_000;
+
 export function useRecitation(
   ayah: AyahRecord,
   service: RecognitionService = nativeRecognitionService,
@@ -40,6 +46,7 @@ export function useRecitation(
       },
       onError => {
         setStatus('error');
+        setScoring(false);
         setMessage(onError);
       },
     );
@@ -47,16 +54,17 @@ export function useRecitation(
 
   useEffect(() => {
     return service.subscribeTake(payload => {
+      // The take is over the moment this event arrives: hand the controls back
+      // at once, then score with the loader visible while the UI stays live.
+      setStatus('idle');
       setScoring(true);
-      setTimeout(() => {
-        try {
-          setReport(reportFromTake(payload, ayah));
-        } catch (error) {
-          setMessage(error instanceof Error ? error.message : String(error));
-        } finally {
-          setScoring(false);
-        }
-      }, 0);
+      setMessage(null);
+      reportFromTake(payload, ayah)
+        .then(next => setReport(next))
+        .catch(error =>
+          setMessage(error instanceof Error ? error.message : String(error)),
+        )
+        .finally(() => setScoring(false));
     });
   }, [service, ayah]);
 
@@ -66,7 +74,11 @@ export function useRecitation(
     setMessage(null);
     setStatus('listening');
     try {
-      await service.startListening(ayah);
+      await withTimeout(
+        service.startListening(ayah),
+        START_ACK_TIMEOUT_MS,
+        'Listening did not start in time.',
+      );
     } catch (error) {
       setStatus('error');
       setMessage(error instanceof Error ? error.message : String(error));
@@ -93,7 +105,11 @@ export function useRecitation(
     setMessage(null);
     setStatus('listening');
     try {
-      await service.playSampleClip();
+      await withTimeout(
+        service.playSampleClip(),
+        START_ACK_TIMEOUT_MS,
+        'The sample clip did not start in time.',
+      );
     } catch (error) {
       setStatus('error');
       setMessage(error instanceof Error ? error.message : String(error));

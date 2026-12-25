@@ -118,8 +118,12 @@ function median(values: readonly number[]): number | null {
     : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-/** Steps 1–14 of ref/engine.md, returning detailed values for the vectors gate. */
-export function scoreTake(input: EngineInput): any {
+/**
+ * Steps 1–14 of ref/engine.md, returning detailed values for the vectors gate.
+ * A generator: each `yield` falls between candidate CTC passes (the expensive
+ * part), so `scoreTakeAsync` can keep the JS thread responsive while scoring.
+ */
+export function* scoreTakeSteps(input: EngineInput): Generator<void, any, void> {
   const { calibration, context, optIn = [] } = input;
   const ctx = calibration.contexts[context];
   if (!ctx) throw new Error(`No calibration for context ${context}`);
@@ -157,6 +161,7 @@ export function scoreTake(input: EngineInput): any {
     const seenOrder: string[] = [];
 
     for (const cand of candidates(window, true)) {
+      yield;
       const alt = [...path.slice(0, i), ...cand.window, ...path.slice(i + windowLen)];
       const llrA = ctcLogLikelihood(A, alt, BLANK) - llAP;
       const llrB = ctcLogLikelihood(B, alt, BLANK) - llBP;
@@ -321,6 +326,7 @@ export function scoreTake(input: EngineInput): any {
       let bestLabel = '';
       let bestCls = '';
       for (const cand of candidates(window, false)) {
+        yield;
         const alt = [...path.slice(0, start), ...cand.window, ...path.slice(end + 1)];
         const llrA = ctcLogLikelihood(A, alt, BLANK) - llAP;
         const llrB = ctcLogLikelihood(B, alt, BLANK) - llBP;
@@ -354,4 +360,34 @@ export function scoreTake(input: EngineInput): any {
     gemination,
     must_flag: mustFlag,
   };
+}
+
+/** Synchronous drain of the steps: identical maths, used by the vectors gate. */
+export function scoreTake(input: EngineInput): any {
+  const steps = scoreTakeSteps(input);
+  let step = steps.next();
+  while (!step.done) step = steps.next();
+  return step.value;
+}
+
+/** How much scoring work may run before the event loop gets a turn. */
+const YIELD_INTERVAL_MS = 16;
+
+/**
+ * Drains the steps while yielding to the event loop, so the UI, the Stop
+ * button and Metro stay responsive while a long take is being scored.
+ */
+export async function scoreTakeAsync(input: EngineInput): Promise<any> {
+  const steps = scoreTakeSteps(input);
+  let lastYield = Date.now();
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+    if (Date.now() - lastYield >= YIELD_INTERVAL_MS) {
+      await new Promise<void>(resolve => {
+        setTimeout(resolve, 0);
+      });
+      lastYield = Date.now();
+    }
+  }
 }

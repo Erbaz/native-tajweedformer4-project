@@ -1,7 +1,7 @@
 /* eslint-disable no-bitwise */
 import { splitAyahWords } from '../recitation/ayahWords';
 import type { AyahRecord } from '../recitation/types';
-import { scoreTake } from './engine';
+import { scoreTakeAsync } from './engine';
 import type { ScoringReportData, TakePayload, WordReportRow } from './types';
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -34,11 +34,15 @@ function arabicWords(ayah: AyahRecord): string[] {
   return splitAyahWords(ayah.text);
 }
 
-/** Calibrated word-by-word report from the whole take. Never invents a score. */
-export function reportFromTake(
+/**
+ * Calibrated word-by-word report from the whole take. Never invents a score.
+ * Async: the engine yields to the event loop while it scores, so the JS thread
+ * stays responsive on long takes.
+ */
+export async function reportFromTake(
   payload: TakePayload,
   ayah: AyahRecord,
-): ScoringReportData {
+): Promise<ScoringReportData> {
   const arabic = arabicWords(ayah);
   const rows: WordReportRow[] = arabic.map((word, wordIndex) => ({
     wordIndex,
@@ -96,7 +100,7 @@ export function reportFromTake(
     }
   }
 
-  const result = scoreTake({
+  const result = await scoreTakeAsync({
     heads,
     calibration: JSON.parse(payload.calibration.json),
     context: payload.context,

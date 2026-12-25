@@ -42,6 +42,11 @@ export function ScoringReport({ report, scoring, status }: ScoringReportProps) {
           </Text>
         </View>
       ))}
+      {report.rows.every(row => row.notes.length === 0) ? (
+        <Text style={styles.disclaimer}>
+          No validated checks flagged for this take under the strict preset.
+        </Text>
+      ) : null}
       {report.partial ? (
         <Text style={styles.disclaimer}>
           Reference pack unavailable: madd, qalqalah and shadda checks are

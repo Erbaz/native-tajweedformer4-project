@@ -8,7 +8,7 @@ The screen shows:
 2. **Raw transcription** — `chunk.decoded.text`, what the model heard so far (a space-separated phonetic token stream).
 3. **Ayah text (expected)** — full-diacritic Uthmani Arabic of the selected ayah, loaded from `src/data/ayahs.json`, split into word chips. During a take, the chip reached by the decoded word count is highlighted (following position only, never marking right or wrong). After the take, words with validated flags are underlined.
 4. **Phonetic breakdown** — collapsed by default; expands to `chunk.decoded.tokens` with timing and uncalibrated display confidence.
-5. **Scoring report** — a non-blocking per-word table filled after the take by the documented calibrated engine (`src/features/scoring/`), showing validated checks only (`strict` preset).
+5. **Scoring report** — a non-blocking per-word table filled after the take by the documented calibrated engine (`src/features/scoring/`), showing validated checks only (`strict` preset). The engine drains in slices that yield to the event loop, so the UI stays usable while a long take is scored.
 
 While a take runs, the app only shows what was heard. All judgements are computed after `session.finish()`, never from live chunks.
 
