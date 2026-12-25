@@ -11,6 +11,7 @@ import android.util.Log
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicBoolean
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -18,12 +19,16 @@ import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.WritableMap
 import com.facebook.react.modules.core.DeviceEventManagerModule
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Bridge between React Native and the on-device TajweedFormer SDK. */
 class TajweedRecognitionModule(
@@ -34,6 +39,17 @@ class TajweedRecognitionModule(
   private var activeJob: Job? = null
   private var session: TajweedSession? = null
   private var finishedHeads: TajweedHeads? = null
+
+  /** One in-flight take: its session, a one-shot stop latch and its completion signal. */
+  private class TakeState(val session: TajweedSession) {
+    val stopRequested = AtomicBoolean(false)
+
+    /** Completed with `true` once JS has been told the outcome (take event or error). */
+    val done = CompletableDeferred<Boolean>()
+  }
+
+  /** The take currently in flight; null while idle. */
+  @Volatile private var activeTake: TakeState? = null
 
   /** One Client per process; the SDK rejects a second open Client. */
   private val client: TajweedClient by lazy {
@@ -75,28 +91,79 @@ class TajweedRecognitionModule(
         val refInfo = prepareReference(model, surah, ayah)
         val take = model.listen(takeOptions())
         session = take
+        val state = TakeState(take)
+        activeTake = state
         promise.resolve(null)
-        collectTake(model, take, surah, ayah, refInfo)
+        collectTake(model, take, state, surah, ayah, refInfo)
       } catch (error: Exception) {
         session = null
+        activeTake = null
         reject(error, promise)
       }
     }
   }
 
+  /**
+   * Stops the running take. The collector coroutine is never cancelled on the normal
+   * path, so `reportRecited` and the `TajweedTake` event (which the scoring report
+   * waits for) still happen. If `finish()` hangs, the session is cancelled as a
+   * safety ejection and JS is told that this take has no report.
+   */
   @ReactMethod
   fun stopListening(promise: Promise) {
+    val state = activeTake
+    if (state == null || activeJob?.isActive != true) {
+      promise.resolve(null)
+      return
+    }
+    if (!state.stopRequested.compareAndSet(false, true)) {
+      // A stop is already in flight for this take; it resolves the UI.
+      promise.resolve(null)
+      return
+    }
     scope.launch {
       try {
-        finishedHeads = session?.finish()
+        val heads = withTimeoutOrNull(STOP_FINISH_TIMEOUT_MS) { state.session.finish() }
+        if (heads != null) {
+          finishedHeads = heads
+        } else {
+          // Safety ejection: `finish()` did not return; hard-cancel the session.
+          Log.w(
+            TAG,
+            "finish() did not end the take within ${STOP_FINISH_TIMEOUT_MS} ms; cancelling it",
+          )
+          try {
+            state.session.cancel()
+          } catch (error: Exception) {
+            Log.w(TAG, "Cancel after finish timeout: ${codeOf(error)}")
+          }
+        }
       } catch (error: Exception) {
+        // The take may have ended by itself between the stop press and here.
         Log.w(TAG, "Stop finish: ${codeOf(error)}")
-      } finally {
-        activeJob?.cancel()
-        activeJob = null
-        session = null
-        promise.resolve(null)
       }
+      val toldJs = withTimeoutOrNull(STOP_EMIT_TIMEOUT_MS) { state.done.await() } ?: false
+      if (!toldJs) {
+        // Safety ejection: the collector never finished; force it out and say so.
+        try {
+          state.session.cancel()
+        } catch (error: Exception) {
+          Log.w(TAG, "Cancel stuck collector: ${codeOf(error)}")
+        }
+        activeJob?.cancel()
+        if (activeTake === state) activeTake = null
+        val diagnose = try {
+          client.diagnose().toJson()
+        } catch (error: Exception) {
+          "unavailable"
+        }
+        Log.i(TAG, "diagnose after ejection: $diagnose")
+        emitError(
+          ERROR_STOP_TIMEOUT,
+          "The take did not end on its own and was cancelled, so this take has no scoring report.",
+        )
+      }
+      promise.resolve(null)
     }
   }
 
@@ -108,22 +175,35 @@ class TajweedRecognitionModule(
       return
     }
     activeJob = scope.launch {
+      var state: TakeState? = null
       try {
         val model = client.model()
         finishedHeads = null
         val clip = model.sampleClips.first()
         val take = model.listen(clip, sampleOptions())
         session = take
+        val takeState = TakeState(take)
+        state = takeState
+        activeTake = takeState
         promise.resolve(null)
         take.chunks.collect { chunk -> emitChunk(chunk, null, model.tokens.wordBar) }
-        val heads = finishedHeads ?: take.finish()
+        val heads = headsFor(take)
         finishedHeads = null
         emitTake(model, heads, null, null)
+        takeState.done.complete(true)
         Log.i(TAG, "diagnose: ${client.diagnose().toJson()}")
       } catch (error: Exception) {
-        reject(error, promise)
+        if (error is CancellationException) {
+          Log.w(TAG, "Sample take cancelled")
+          state?.done?.complete(false)
+        } else {
+          reject(error, promise)
+          state?.done?.complete(true)
+        }
       } finally {
         session = null
+        if (state != null && activeTake === state) activeTake = null
+        state?.done?.complete(false)
       }
     }
   }
@@ -188,25 +268,57 @@ class TajweedRecognitionModule(
     return wordEnds.lastIndex
   }
 
+  /**
+   * `session.finish()` after stopListening already finished the session may throw,
+   * but its result is stored in `finishedHeads` right after; wait briefly for it.
+   */
+  private suspend fun headsFor(take: TajweedSession): TajweedHeads {
+    try {
+      return finishedHeads ?: take.finish()
+    } catch (error: Exception) {
+      var stored = finishedHeads
+      var waitedMs = 0L
+      while (stored == null && waitedMs < STORED_HEADS_WAIT_MS) {
+        delay(50)
+        stored = finishedHeads
+        waitedMs += 50
+      }
+      if (stored != null) return stored
+      throw error
+    }
+  }
+
   private suspend fun collectTake(
     model: TajweedModel,
     take: TajweedSession,
+    state: TakeState,
     surah: Int,
     ayah: Int,
     refInfo: ReferenceInfo,
   ) {
     try {
       take.chunks.collect { chunk -> emitChunk(chunk, refInfo, model.tokens.wordBar) }
-      val heads = finishedHeads ?: take.finish()
+      // The session's silence handling ends the flow by itself; stopListening's
+      // `finish()` may have ended it first, so fall back to its stored heads.
+      val heads = headsFor(take)
       finishedHeads = null
       take.reportRecited(surah = surah, ayahFrom = ayah, ayahTo = ayah)
       emitTake(model, heads, ayah = surah to ayah, refInfo = refInfo)
+      state.done.complete(true)
     } catch (error: Exception) {
-      Log.e(TAG, "Take failed", error)
-      emitError(codeOf(error), messageOf(error))
+      if (error is CancellationException) {
+        // Cancelled as a safety ejection; the ejector tells JS what happened.
+        Log.w(TAG, "Take cancelled")
+      } else {
+        Log.e(TAG, "Take failed", error)
+        emitError(codeOf(error), messageOf(error))
+        state.done.complete(true)
+      }
     } finally {
-      session = null
+      if (activeTake === state) activeTake = null
+      if (session === take) session = null
       finishedHeads = null
+      state.done.complete(false)
     }
   }
 
@@ -404,6 +516,7 @@ class TajweedRecognitionModule(
   override fun onCatalystInstanceDestroy() {
     session?.cancel()
     session = null
+    activeTake = null
     activeJob?.cancel()
     scope.cancel()
     super.onCatalystInstanceDestroy()
@@ -417,6 +530,16 @@ class TajweedRecognitionModule(
     private const val EVENT_ERROR = "TajweedError"
     private const val ERROR_MISSING_KEY = "missing_key"
     private const val ERROR_SESSION_OPEN = "session_open"
+    private const val ERROR_STOP_TIMEOUT = "stop_timeout"
+
+    /** How long `session.finish()` may take when stopping, before the session is cancelled. */
+    private const val STOP_FINISH_TIMEOUT_MS = 5_000L
+
+    /** How long the collector may take after a stop before it is forced out. */
+    private const val STOP_EMIT_TIMEOUT_MS = 10_000L
+
+    /** How long to wait for stopListening's stored heads when `finish()` raced it. */
+    private const val STORED_HEADS_WAIT_MS = 2_000L
     private val SCORING_HEADS = listOf(
       "log_probs",
       "inter1_log_probs",

@@ -5,6 +5,14 @@ import { nativeRecognitionService } from '../../services/recognition/nativeRecog
 import type { RecognitionService } from '../../services/recognition/types';
 import { emptyTake } from './mapDecodedToView';
 import type { AyahRecord, HeardTake, RecitationStatus } from './types';
+import { withTimeout } from './withTimeout';
+
+/**
+ * The native stop ladder (finish, then cancel) always answers within
+ * STOP_FINISH_TIMEOUT_MS + STOP_EMIT_TIMEOUT_MS on the Kotlin side; this is the
+ * last-resort guard that keeps the UI usable if it ever does not.
+ */
+const STOP_ACK_TIMEOUT_MS = 20_000;
 
 export function useRecitation(
   ayah: AyahRecord,
@@ -67,7 +75,11 @@ export function useRecitation(
 
   const stop = useCallback(async () => {
     try {
-      await service.stopListening();
+      await withTimeout(
+        service.stopListening(),
+        STOP_ACK_TIMEOUT_MS,
+        'Stop did not answer in time.',
+      );
     } catch (error) {
       setMessage(error instanceof Error ? error.message : String(error));
     } finally {

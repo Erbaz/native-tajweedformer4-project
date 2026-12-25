@@ -28,6 +28,7 @@ We do not capture audio, manage sample buffers, resample, or write our own VAD. 
 
 - `model.listen()` requests `RECORD_AUDIO` itself and captures at the device's own rate; no sample rate appears in app code.
 - `TajweedSessionOptions(endOnSilenceMs = 1500)` ends a take after silence following speech, and the last chunk carries `decoded.isFinal`.
+- **Stop is a ladder, never a trap.** Pressing Stop asks `session.finish()`; if that does not return within 5 s (a stalled take), the session is cancelled as a safety ejection and the app says so — an ejected take has no scoring report. The collector coroutine is never cancelled on the normal path, so a stopped take still emits `TajweedTake` and gets its report.
 - If the app ever owns its audio, the documented alternative is `model.session()` with `session.push(samples)`.
 - `model.sampleClips` with `model.listen(clip)` plays a built-in clip through the same path, so inference can be checked without a microphone.
 
