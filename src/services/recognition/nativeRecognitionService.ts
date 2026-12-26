@@ -23,13 +23,27 @@ function getNativeModule(): TajweedRecognitionNative {
   return module as TajweedRecognitionNative;
 }
 
+export type HeardWordEvent = {
+  index: number;
+  ids: number[];
+  firstMs: number;
+  lastMs: number;
+  confidence: number;
+  /** Exclusive index of this word's last token in `decoded.tokens` (bars included). */
+  tokenEnd: number;
+};
+
+export type ReferenceEvent = {
+  words: Array<{ index: number; units: number[] }>;
+};
+
 export const nativeRecognitionService: RecognitionService = {
   prefetch: () => getNativeModule().prefetch(),
   startListening: ({ surah, ayah }) =>
     getNativeModule().startListening(surah, ayah),
   stopListening: () => getNativeModule().stopListening(),
   playSampleClip: () => getNativeModule().playSampleClip(),
-  subscribe: (onTake, onError) => {
+  subscribe: (onTake, onReference, onError) => {
     if (Platform.OS !== 'android' || !NativeModules.TajweedRecognition) {
       return () => {};
     }
@@ -37,12 +51,19 @@ export const nativeRecognitionService: RecognitionService = {
     const chunkSubscription = emitter.addListener('TajweedChunk', payload => {
       onTake(mapDecodedToView(payload as DecodedChunk));
     });
+    const referenceSubscription = emitter.addListener(
+      'TajweedReference',
+      payload => {
+        onReference(payload as ReferenceEvent);
+      },
+    );
     const errorSubscription = emitter.addListener('TajweedError', payload => {
       const event = payload as { message?: string };
       onError(event.message ?? 'Recognition failed.');
     });
     return () => {
       chunkSubscription.remove();
+      referenceSubscription.remove();
       errorSubscription.remove();
     };
   },

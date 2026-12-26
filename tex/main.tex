@@ -88,7 +88,8 @@ against what the verse has, never as a ruling.
 \section{System model}\label{sec:model}
 
 \paragraph{Take lifecycle.} The SDK owns capture: \texttt{model.listen()} records at
-the device's rate and ends the take after silence (or on the app's stop request). At
+the device's rate; with \texttt{endOnSilenceMs = null} pauses do not end the take---the
+reciter confirms its end with Stop, which calls \texttt{session.finish()}. At
 \texttt{session.finish()}---and only then, over the whole take---the model emits
 \emph{heads}: matrices $h \in \mathbb{R}^{F \times 38}$ of log-probabilities
 (one row per $\sim$20\,ms frame, one column per token) for the two CTC heads used

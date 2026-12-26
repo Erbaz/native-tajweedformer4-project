@@ -1,9 +1,14 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { reportFromTake } from '../../features/scoring/scoreFromTake';
 import type { ScoringReportData } from '../../features/scoring/types';
 import { nativeRecognitionService } from '../../services/recognition/nativeRecognitionService';
-import type { RecognitionService } from '../../services/recognition/types';
+import type {
+  RecognitionService,
+  ReferenceListener,
+} from '../../services/recognition/types';
 import { emptyTake } from './mapDecodedToView';
+import { feedChunk, initialTrackerState } from './wordTracker';
+import type { RenderedTrack, TrackerState } from './wordTracker';
 import type { AyahRecord, HeardTake, RecitationStatus } from './types';
 import { withTimeout } from './withTimeout';
 
@@ -30,6 +35,13 @@ export function useRecitation(
   const [report, setReport] = useState<ScoringReportData | null>(null);
   const [scoring, setScoring] = useState(false);
   const [progress, setProgress] = useState<string | null>(null);
+  const [tracks, setTracks] = useState<RenderedTrack[]>([]);
+
+  // Tracker state lives in a ref: it's a pure reducer fed by chunks, no React
+  // render dependency needed on every word.
+  const trackerRef = useRef<TrackerState>(initialTrackerState());
+  // Expected word units from model.reference (set once at take start).
+  const expectedRef = useRef<{ index: number; ids: number[] }[] | null>(null);
 
   useEffect(() => {
     service
@@ -39,24 +51,55 @@ export function useRecitation(
       );
   }, [service]);
 
+  const handleReference: ReferenceListener = useCallback(
+    reference => {
+      expectedRef.current = reference.words.map(w => ({
+        index: w.index,
+        ids: w.units,
+      }));
+    },
+    [],
+  );
+
   useEffect(() => {
     return service.subscribe(
       onTake => {
         setTake(onTake);
         setStatus('listening');
+
+        // Feed the chunk's settled heard words to the tracker; the final chunk
+        // ends live tracking so the post-take flagged rendering takes over.
+        if (onTake.isFinal) {
+          trackerRef.current = initialTrackerState();
+          setTracks([]);
+          return;
+        }
+        const result = feedChunk(
+          trackerRef.current,
+          onTake.units,
+          onTake.settledUnits,
+          expectedRef.current,
+        );
+        trackerRef.current = result.state;
+        setTracks(result.tracks);
       },
+      handleReference,
       onError => {
+        trackerRef.current = initialTrackerState();
+        setTracks([]);
         setStatus('error');
         setScoring(false);
         setMessage(onError);
       },
     );
-  }, [service]);
+  }, [service, handleReference]);
 
   useEffect(() => {
     return service.subscribeTake(payload => {
       // The take is over the moment this event arrives: hand the controls back
       // at once, then score with the loader visible while the UI stays live.
+      trackerRef.current = initialTrackerState();
+      setTracks([]);
       setStatus('idle');
       setScoring(true);
       setProgress(null);
@@ -76,6 +119,10 @@ export function useRecitation(
   }, [service, ayah]);
 
   const start = useCallback(async () => {
+    // Reset the tracker for a new take.
+    trackerRef.current = initialTrackerState();
+    expectedRef.current = null;
+    setTracks([]);
     setTake(emptyTake);
     setReport(null);
     setMessage(null);
@@ -107,6 +154,9 @@ export function useRecitation(
   }, [service]);
 
   const playSample = useCallback(async () => {
+    trackerRef.current = initialTrackerState();
+    expectedRef.current = null;
+    setTracks([]);
     setTake(emptyTake);
     setReport(null);
     setMessage(null);
@@ -123,5 +173,5 @@ export function useRecitation(
     }
   }, [service]);
 
-  return { status, take, message, report, scoring, progress, start, stop, playSample };
+  return { status, take, message, report, scoring, tracks, progress, start, stop, playSample };
 }

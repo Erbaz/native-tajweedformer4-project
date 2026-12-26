@@ -6,7 +6,6 @@ import { findAyah, getAllAyahs, getDefaultAyah } from '../../data/ayahRepository
 import { targetAyah } from '../../data/targetAyah';
 import { colors } from '../../theme/colors';
 import { spacing } from '../../theme/spacing';
-import { splitAyahWords } from './ayahWords';
 import { AyahPanel } from './AyahPanel';
 import { AyahScriptPanel } from './AyahScriptPanel';
 import { AyahSelector } from './AyahSelector';
@@ -21,14 +20,9 @@ export function RecitationScreen() {
   const [selectedAyah, setSelectedAyah] = useState<AyahRecord>(
     () => findAyah(targetAyah.surah, targetAyah.ayah) ?? getDefaultAyah(),
   );
-  const { status, take, message, report, scoring, progress, start, stop, playSample } =
+  const { status, take, message, report, scoring, tracks, progress, start, stop, playSample } =
     useRecitation(selectedAyah);
 
-  const wordCount = splitAyahWords(selectedAyah.text).length;
-  const activeWordIndex =
-    status === 'listening' && take.activeWordIndex >= 0
-      ? Math.min(take.activeWordIndex, wordCount - 1)
-      : null;
   const flaggedWords =
     report?.available && report
       ? report.rows.filter(row => row.notes.length > 0).map(row => row.wordIndex)
@@ -58,7 +52,7 @@ export function RecitationScreen() {
       <Section title="Ayah text (expected)">
         <AyahScriptPanel
           ayah={selectedAyah}
-          activeWordIndex={activeWordIndex}
+          tracks={tracks}
           flaggedWords={flaggedWords}
         />
       </Section>

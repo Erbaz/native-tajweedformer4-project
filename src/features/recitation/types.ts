@@ -20,9 +20,11 @@ export type HeardToken = {
 export type HeardTake = {
   text: string;
   tokens: HeardToken[];
+  /** Decoded non-bar unit ids in order (live CTC often emits no word bars). */
+  units: number[];
+  /** Count of leading units that are settled (won't be rewritten). */
+  settledUnits: number;
   settled: number;
-  wordCount: number;
-  activeWordIndex: number;
   isFinal: boolean;
 };
 

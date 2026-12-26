@@ -96,6 +96,9 @@ class TajweedRecognitionModule(
         val model = client.model()
         finishedHeads = null
         val refInfo = prepareReference(model, surah, ayah)
+        val expectedWords = refInfo.expectedWords ?: emptyList()
+        emitReference(expectedWords)
+        Log.i(TAG, "Reference words: ${expectedWords.size}")
         val take = model.listen(takeOptions())
         session = take
         val state = TakeState(take)
@@ -178,6 +181,7 @@ class TajweedRecognitionModule(
       try {
         val model = client.model()
         finishedHeads = null
+        emitReference(emptyList())
         val clip = model.sampleClips.first()
         val take = model.listen(clip, sampleOptions())
         session = take
@@ -185,7 +189,7 @@ class TajweedRecognitionModule(
         state = takeState
         activeTake = takeState
         promise.resolve(null)
-        take.chunks.collect { chunk -> emitChunk(chunk, null, model.tokens.wordBar) }
+        take.chunks.collect { chunk -> emitChunk(chunk, model.tokens.wordBar) }
         val heads = headsFor(take)
         finishedHeads = null
         emitTake(model, heads, null, null)
@@ -221,7 +225,8 @@ class TajweedRecognitionModule(
 
   private class ReferenceInfo(
     val units: IntArray?,
-    val wordEnds: IntArray?,
+    /** Expected word unit ids, split at the word bar (for live word tracking). */
+    val expectedWords: List<IntArray>?,
     val words: List<ai.quranlab.tajweedformer.TajweedReferenceWord>?,
   )
 
@@ -230,6 +235,7 @@ class TajweedRecognitionModule(
     surah: Int,
     ayah: Int,
   ): ReferenceInfo {
+    val wordBar = model.tokens.wordBar
     val reference = model.reference ?: return ReferenceInfo(null, null, null)
     try {
       if (!reference.isDownloaded) reference.fetch()
@@ -242,14 +248,19 @@ class TajweedRecognitionModule(
       Log.w(TAG, "Reference units: ${codeOf(error)}")
       null
     }
-    val wordEnds = units?.let { u ->
-      val ends = mutableListOf<Int>()
-      var count = 0
+    val expectedWords = units?.let { u ->
+      val out = mutableListOf<IntArray>()
+      var cur = mutableListOf<Int>()
       for (id in u) {
-        if (id == model.tokens.wordBar) ends.add(count) else count++
+        if (id == wordBar) {
+          if (cur.isNotEmpty()) out.add(cur.toIntArray())
+          cur = mutableListOf()
+        } else {
+          cur.add(id)
+        }
       }
-      ends.add(count)
-      ends.toIntArray()
+      if (cur.isNotEmpty()) out.add(cur.toIntArray())
+      out
     }
     val words = try {
       reference.words(surah, ayah)
@@ -258,13 +269,7 @@ class TajweedRecognitionModule(
       Log.w(TAG, "Reference words unavailable: ${codeOf(error)}")
       null
     }
-    return ReferenceInfo(units, wordEnds, words)
-  }
-
-  private fun activeWordIndexFor(heardUnits: Int, wordEnds: IntArray?): Int {
-    if (wordEnds == null || wordEnds.isEmpty()) return -1
-    for (i in wordEnds.indices) if (heardUnits < wordEnds[i]) return i
-    return wordEnds.lastIndex
+    return ReferenceInfo(units, expectedWords, words)
   }
 
   /**
@@ -296,9 +301,9 @@ class TajweedRecognitionModule(
     refInfo: ReferenceInfo,
   ) {
     try {
-      take.chunks.collect { chunk -> emitChunk(chunk, refInfo, model.tokens.wordBar) }
-      // The session's silence handling ends the flow by itself; stopListening's
-      // `finish()` may have ended it first, so fall back to its stored heads.
+      take.chunks.collect { chunk -> emitChunk(chunk, model.tokens.wordBar) }
+      // The session only ends when stopListening calls `finish()`; use its
+      // stored heads, falling back to `take.finish()` if the collector won the race.
       val heads = headsFor(take)
       finishedHeads = null
       take.reportRecited(surah = surah, ayahFrom = ayah, ayahTo = ayah)
@@ -321,8 +326,13 @@ class TajweedRecognitionModule(
     }
   }
 
+  /**
+   * `endOnSilenceMs = null` disables auto-ending on silence, so a pause never
+   * cuts the take short: the reciter confirms the end by pressing Stop, which
+   * calls `session.finish()`.
+   */
   private fun takeOptions(): TajweedSessionOptions =
-    TajweedSessionOptions(heads = SCORING_HEADS, endOnSilenceMs = 1500)
+    TajweedSessionOptions(heads = SCORING_HEADS, endOnSilenceMs = null)
 
   private fun sampleOptions(): TajweedSessionOptions =
     TajweedSessionOptions(heads = SCORING_HEADS)
@@ -434,7 +444,21 @@ class TajweedRecognitionModule(
   private fun intArray(values: List<Int>) =
     Arguments.createArray().apply { values.forEach { pushInt(it) } }
 
-  private fun emitChunk(chunk: TajweedChunk, refInfo: ReferenceInfo?, wordBar: Int) {
+  /** Expected unit ids of the ayah, emitted once before the first chunk of a take. */
+  private fun emitReference(expectedWords: List<IntArray>) {
+    val words = Arguments.createArray()
+    expectedWords.forEachIndexed { index, units ->
+      words.pushMap(
+        Arguments.createMap().apply {
+          putInt("index", index)
+          putArray("units", intArray(units.toList()))
+        },
+      )
+    }
+    emit(EVENT_REFERENCE, Arguments.createMap().apply { putArray("words", words) })
+  }
+
+  private fun emitChunk(chunk: TajweedChunk, wordBar: Int) {
     val decoded = chunk.decoded
     val tokens = Arguments.createArray()
     decoded.tokens.forEach { token ->
@@ -449,18 +473,23 @@ class TajweedRecognitionModule(
         },
       )
     }
+    // Live CTC decoding often emits no word bars at all, so `decoded.words` can
+    // be one word spanning the whole take. Forward the raw non-bar unit stream
+    // instead; the JS tracker aligns it to `model.reference`'s word boundaries.
+    val units = Arguments.createArray()
+    decoded.tokens.forEach { token ->
+      if (token.id != wordBar) units.pushInt(token.id)
+    }
+    val settledUnits = decoded.tokens.take(decoded.settled).count { it.id != wordBar }
     emit(
       EVENT_CHUNK,
       Arguments.createMap().apply {
         putString("text", decoded.text)
         putInt("settled", decoded.settled)
+        putInt("settledUnits", settledUnits)
         putBoolean("isFinal", decoded.isFinal)
-        putInt("wordCount", decoded.words.size)
-        putInt(
-          "activeWordIndex",
-          activeWordIndexFor(decoded.tokens.count { it.id != wordBar }, refInfo?.wordEnds),
-        )
         putArray("tokens", tokens)
+        putArray("units", units)
       },
     )
   }
@@ -540,6 +569,7 @@ class TajweedRecognitionModule(
     const val NAME = "TajweedRecognition"
     private const val TAG = "QuranLab"
     private const val EVENT_CHUNK = "TajweedChunk"
+    private const val EVENT_REFERENCE = "TajweedReference"
     private const val EVENT_TAKE = "TajweedTake"
     private const val EVENT_ERROR = "TajweedError"
     private const val ERROR_MISSING_KEY = "missing_key"

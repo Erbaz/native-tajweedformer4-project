@@ -6,7 +6,7 @@ The screen shows:
 
 1. **Ayah** — picker for the 10 sample ayahs, plus the selected reference.
 2. **Raw transcription** — `chunk.decoded.text`, what the model heard so far (a space-separated phonetic token stream).
-3. **Ayah text (expected)** — full-diacritic Uthmani Arabic of the selected ayah, loaded from `src/data/ayahs.json`, split into word chips. During a take, the chip reached by the decoded word count is highlighted (following position only, never marking right or wrong). After the take, words with validated flags are underlined.
+3. **Ayah text (expected)** — full-diacritic Uthmani Arabic of the selected ayah, loaded from `src/data/ayahs.json`, split into word chips. During a take, a multi-track highlighter (`src/features/recitation/wordTracker.ts`, `docs/word-tracker-plan.md`) aligns the settled decoded unit stream against `model.reference`'s expected unit ids: each live track highlights its **whole traversed word sequence** in its own color, and tracks persist until a later track resolves to a subsequence of an earlier one (which is then refocused) — following position only, never marking right or wrong. After the take, words with validated flags are underlined.
 4. **Phonetic breakdown** — collapsed by default; expands to `chunk.decoded.tokens` with timing and uncalibrated display confidence.
 5. **Scoring report** — a non-blocking per-word table filled after the take by the documented calibrated engine (`src/features/scoring/`), showing validated checks only (`strict` preset). The engine drains in slices that yield to the event loop, so the UI stays usable while a long take is scored.
 
@@ -27,7 +27,7 @@ The app's own judgement is implemented in `src/features/scoring/` following the 
 We do not capture audio, manage sample buffers, resample, or write our own VAD. The TajweedFormer SDK owns that path:
 
 - `model.listen()` requests `RECORD_AUDIO` itself and captures at the device's own rate; no sample rate appears in app code.
-- `TajweedSessionOptions(endOnSilenceMs = 1500)` ends a take after silence following speech, and the last chunk carries `decoded.isFinal`.
+- `TajweedSessionOptions(endOnSilenceMs = null)` leaves the take running through pauses: only pressing **Stop** calls `session.finish()`, and the last chunk then carries `decoded.isFinal`.
 - **Stop is a ladder, never a trap.** Pressing Stop asks `session.finish()`; if that does not return within 5 s (a stalled take), the session is cancelled as a safety ejection and the app says so — an ejected take has no scoring report. The collector coroutine is never cancelled on the normal path, so a stopped take still emits `TajweedTake` and gets its report.
 - If the app ever owns its audio, the documented alternative is `model.session()` with `session.push(samples)`.
 - `model.sampleClips` with `model.listen(clip)` plays a built-in clip through the same path, so inference can be checked without a microphone.
@@ -81,7 +81,9 @@ src/
     AyahPanel.tsx                            shows the selected reference
     AyahSelector.tsx                         picker for the sample ayahs
     TranscriptionPanel.tsx                   shows raw phonetic transcription
-    AyahScriptPanel.tsx                      word chips in full-diacritic Arabic + live highlight
+    wordMatch.ts                             unit-id similarity heuristic
+    wordTracker.ts                           multi-track live word position tracker
+    AyahScriptPanel.tsx                      word chips in full-diacritic Arabic + multi-track live highlight
     PhoneticBreakdownPanel.tsx               collapsed expandable decoded tokens
     ScoringReport.tsx                        non-blocking per-word calibrated report
     RecitationControls.tsx                   Recite / Stop / Play sample
