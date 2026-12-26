@@ -99,6 +99,16 @@ the \emph{calibration} from \texttt{model.calibration} (thresholds, fusion weigh
 cuts), read-only data that the SDK never applies itself. Judgement is the app's code,
 built exactly as specified in~\cite{engine}.
 
+\paragraph{Live position following.} While a take is running, \texttt{chunk.decoded}
+streams cumulative non-bar unit ids and a \texttt{settled} prefix count (live CTC
+decoding often omits word bars, so \texttt{decoded.words} cannot be used for word
+boundaries). A pure position-only tracker aligns settled units against
+\texttt{model.reference}'s word-split unit arrays using immutable \texttt{saved}
+word segments and \texttt{active} hypotheses: contiguous continuations across CTC
+glitches stay on the same track, confirmed prior sections are preserved across skips,
+and short unconfirmed false starts expire without leaving stale highlights. Nothing in
+this live tracker produces a flag, score, or verdict.
+
 \paragraph{Vocabulary.} The 38-token vocabulary is fixed by the model:
 blank $=0$ (written $\blank$), word bar $=1$, consonants $2\ldots29$, ikhf\=a' nasal
 $=30$, short vowels $a,i,u = 31,32,33$, long vowels $\bar a,\bar\imath,\bar u =

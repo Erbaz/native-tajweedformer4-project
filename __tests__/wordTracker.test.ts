@@ -41,13 +41,13 @@ describe('multi-track word highlighter — acceptance cases', () => {
     // Heard C after E: the new hypothesis [2] is a subsequence of [0..4], so it
     // is resolved away and track 1 is refocused (whole sequence stays highlighted).
     expect(t.hear('C')).toEqual([{ words: [0, 1, 2, 3, 4], slot: 0 }]);
-    expect(t.state.tracks).toHaveLength(1);
-    expect(t.state.tracks[0].id).toBe(1);
-    expect(t.state.tracks[0].unitCursor).toBe(5);
+    expect(t.state.active).toHaveLength(1);
+    expect(t.state.active[0].id).toBe(1);
+    expect(t.state.active[0].unitCursor).toBe(5);
 
     // Continuing D E F advances the refocused track through the second pass.
     expect(t.hear('DEF')).toEqual([{ words: [0, 1, 2, 3, 4, 5], slot: 0 }]);
-    expect(t.state.tracks[0].unitCursor).toBe(6);
+    expect(t.state.active[0].unitCursor).toBe(6);
   });
 
   it('case 2: skipping words keeps both whole sequences highlighted', () => {
@@ -63,7 +63,7 @@ describe('multi-track word highlighter — acceptance cases', () => {
       { words: [0, 1, 2, 3, 4], slot: 0 },
       { words: [6, 7, 8], slot: 1 },
     ]);
-    expect(t.state.tracks).toHaveLength(2);
+    expect(t.state.saved.length + t.state.active.length).toBe(2);
     expect(t.hear('').flatMap(x => x.words)).not.toContain(5);
   });
 
@@ -77,15 +77,15 @@ describe('multi-track word highlighter — acceptance cases', () => {
 
     // B C D: track 1 keeps its own full sequence (no rival words merged into it).
     expect(t.hear('BCD')).toEqual([{ words: [0, 1, 2, 3, 4, 5, 6], slot: 0 }]);
-    expect(t.state.tracks).toHaveLength(1);
-    expect(t.state.tracks[0].history).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(t.state.active).toHaveLength(1);
+    expect(t.state.active[0].words).toEqual([0, 1, 2, 3, 4, 5, 6]);
   });
 
   it('starts mid-ayah at the last occurrence of the first heard word', () => {
     const t = makeTracker(expected('ABCDEFGH'));
     expect(t.hear('E')).toEqual([{ words: [4], slot: 0 }]);
-    expect(t.state.tracks).toHaveLength(1);
-    expect(t.state.tracks[0].anchorUnit).toBe(4);
+    expect(t.state.active).toHaveLength(1);
+    expect(t.state.active[0].anchorUnit).toBe(4);
   });
 
   it('tolerates one substituted unit inside a word', () => {
@@ -95,18 +95,18 @@ describe('multi-track word highlighter — acceptance cases', () => {
       { index: 1, ids: [50] },
     ]);
     expect(t.hear([10, 99, 30])).toEqual([{ words: [0], slot: 0 }]);
-    expect(t.state.tracks).toHaveLength(1);
+    expect(t.state.active).toHaveLength(1);
     expect(t.hear([40, 50])).toEqual([{ words: [0, 1], slot: 0 }]);
-    expect(t.state.tracks).toHaveLength(1);
-    expect(t.state.tracks[0].unitCursor).toBe(5);
+    expect(t.state.active).toHaveLength(1);
+    expect(t.state.active[0].unitCursor).toBe(5);
   });
 
   it('ignores a heard word that matches nothing in the ayah', () => {
     const t = makeTracker(expected('ABCD'));
     expect(t.hear('A')).toEqual([{ words: [0], slot: 0 }]);
     expect(t.hear('Z')).toEqual([{ words: [0], slot: 0 }]);
-    expect(t.state.tracks).toHaveLength(1);
-    expect(t.state.tracks[0].unitCursor).toBe(1);
+    expect(t.state.active).toHaveLength(1);
+    expect(t.state.active[0].unitCursor).toBe(1);
     expect(t.hear('B')).toEqual([{ words: [0, 1], slot: 0 }]);
   });
 
@@ -115,7 +115,7 @@ describe('multi-track word highlighter — acceptance cases', () => {
     // A settled, B still changing: whole sequence [A] plus preview [B].
     let r = feedChunk(initialTrackerState(), [65, 66], 1, exp);
     expect(r.state.consumedUnits).toBe(1);
-    expect(r.state.tracks[0].unitCursor).toBe(1);
+    expect(r.state.active[0].unitCursor).toBe(1);
     expect(r.tracks).toEqual([{ words: [0, 1], slot: 0 }]);
 
     // Decoder rewrites B to C: the preview moves to C, nothing is consumed.
@@ -129,7 +129,7 @@ describe('multi-track word highlighter — acceptance cases', () => {
     // Decoder settles B instead and starts C: B is consumed, C is previewed.
     r = feedChunk(r.state, [65, 66, 67], 2, exp);
     expect(r.state.consumedUnits).toBe(2);
-    expect(r.state.tracks[0].unitCursor).toBe(2);
+    expect(r.state.active[0].unitCursor).toBe(2);
     expect(r.tracks).toEqual([{ words: [0, 1, 2], slot: 0 }]);
   });
 
@@ -138,26 +138,23 @@ describe('multi-track word highlighter — acceptance cases', () => {
     expect(t.hear('AE').map(x => x.words)).toEqual([[0], [4]]);
     expect(t.hear('F').map(x => x.words)).toEqual([[0], [4, 5]]);
     expect(t.hear('G').map(x => x.words)).toEqual([[0], [4, 5, 6]]);
-    expect(t.state.tracks).toHaveLength(2);
+    expect(t.state.active).toHaveLength(2);
 
     const stalled = makeTracker(expected('ABCDEFGH'));
     expect(stalled.hear('A')).toEqual([{ words: [0], slot: 0 }]);
     expect(stalled.hear('ZZZZ')).toEqual([{ words: [0], slot: 0 }]);
-    expect(stalled.state.tracks).toHaveLength(1);
+    expect(stalled.state.active).toHaveLength(1);
   });
 
-  it('keeps every track whose sequence is not a subsequence of an earlier track', () => {
+  it('keeps multi-word confirmed tracks alive across skips', () => {
     const t = makeTracker(expected('ABCDEFGHIJKL'));
-    t.hear('A');
-    t.hear('E');
-    t.hear('I');
-    t.hear('C');
-    expect(t.state.tracks.map(x => x.history)).toEqual([[0], [4], [8], [2]]);
+    t.hear('AB');
+    t.hear('EF');
+    t.hear('IJ');
     expect(t.hear('')).toEqual([
-      { words: [0], slot: 0 },
-      { words: [4], slot: 1 },
-      { words: [8], slot: 2 },
-      { words: [2], slot: 3 },
+      { words: [0, 1], slot: 0 },
+      { words: [4, 5], slot: 1 },
+      { words: [8, 9], slot: 2 },
     ]);
   });
 
@@ -172,7 +169,7 @@ describe('multi-track word highlighter — acceptance cases', () => {
       { words: [0, 1, 2, 3, 4, 5, 6], slot: 0 },
       { words: [6, 7, 8], slot: 1 },
     ]);
-    expect(t.state.tracks).toHaveLength(2);
+    expect(t.state.active).toHaveLength(2);
   });
 
   it('follows multi-unit words from the real 2:255 unit stream (no word bars)', () => {
@@ -192,7 +189,7 @@ describe('multi-track word highlighter — acceptance cases', () => {
     for (let i = 0; i < heard.length; i += 3) {
       const tracks = t.hear(heard.slice(i, i + 3));
       expect(tracks.length).toBeGreaterThan(0);
-      expect(t.state.tracks).toHaveLength(1);
+      expect(t.state.active).toHaveLength(1);
     }
     expect(t.hear('')).toEqual([{ words: [0, 1, 2, 3, 4, 5, 6], slot: 0 }]);
   });
@@ -232,7 +229,7 @@ describe('multi-track word highlighter — acceptance cases', () => {
     // C fits track 3 (expects C at 5), not track 2 (expects D at 2).
     // Track 3 wins; track 2 and its highlight are dropped.
     expect(t.hear('C')).toEqual([{ words: [3, 4, 5], slot: 0 }]);
-    expect(t.state.tracks).toHaveLength(1);
+    expect(t.state.active).toHaveLength(1);
   });
 
   it('never rewrites or merges saved sequences when repeatedly reading from different places', () => {
@@ -240,15 +237,15 @@ describe('multi-track word highlighter — acceptance cases', () => {
     const seen = new Map<number, number[]>();
     for (const chunk of ['ABC', 'GHI', 'ABCDEF', 'GHIJK', 'ABCD']) {
       t.hear(chunk);
-      for (const track of t.state.tracks) {
+      for (const track of t.state.active) {
         const prev = seen.get(track.id) ?? [];
         // Append-only: a saved sequence is never shrunk or rewritten.
-        expect(track.history.slice(0, prev.length)).toEqual(prev);
+        expect(track.words.slice(0, prev.length)).toEqual(prev);
         // Contiguous: rival words are never merged into another track.
-        for (let i = 1; i < track.history.length; i++) {
-          expect(track.history[i]).toBe(track.history[i - 1] + 1);
+        for (let i = 1; i < track.words.length; i++) {
+          expect(track.words[i]).toBe(track.words[i - 1] + 1);
         }
-        seen.set(track.id, [...track.history]);
+        seen.set(track.id, [...track.words]);
       }
     }
     expect(seen.size).toBeGreaterThan(1);
@@ -276,5 +273,90 @@ describe('multi-track word highlighter — acceptance cases', () => {
     // Skipped words 9..12 are unhighlighted; prior track stays saved as is.
     expect(tracks.flatMap(track => track.words)).not.toContain(9);
     expect(tracks.flatMap(track => track.words)).not.toContain(12);
+  });
+
+  it('skips to the second wal-ardh in 2:255 and drops false candidates cleanly', () => {
+    const exp: ExpectedWord[] = capturedFixture.expected.map((ids, index) => ({
+      index,
+      ids,
+    }));
+    // Recite beginning (words 0..3), skip the middle (including first wal-ardh at 18),
+    // and recite second wal-ardh onward (words 43..46).
+    const spoken = [0, 1, 2, 3, 43, 44, 45, 46].flatMap(i => exp[i].ids);
+    const t = makeTracker(exp);
+    let tracks: RenderedTrack[] = [];
+    for (let i = 0; i < spoken.length; i += 3) {
+      tracks = t.hear(spoken.slice(i, i + 3));
+    }
+    expect(tracks).toEqual([
+      { words: [0, 1, 2, 3, 4], slot: 0 },
+      { words: [43, 44, 45, 46], slot: 1 },
+    ]);
+  });
+
+  it('does not let a stalled early track pin forward spawning or emit duplicate provisional tracks', () => {
+    // Track 1 stalls at word 0; track 2 advances to word 4..5.
+    // Skipping ahead to word 7 (before a repeated word 2 later in the ayah)
+    // should still spawn forward at word 7 rather than being pinned to 0.
+    const t = makeTracker(expected('ABCDEFGHCI'));
+    t.hear('A');
+    t.hear('EF');
+    expect(t.hear('H')).toEqual([
+      { words: [0], slot: 0 },
+      { words: [4, 5], slot: 1 },
+      { words: [7], slot: 2 },
+    ]);
+
+    // Unsettled preview matching track 2's cursor (word 6 = 'G') must not
+    // cause track 1 or 3 to emit an extra provisional track.
+    const all = ['A', 'E', 'F', 'H', 'G'].map(idOf);
+    const res = feedChunk(t.state, all, 4, expected('ABCDEFGHCI'));
+    expect(res.tracks).toEqual([
+      { words: [0], slot: 0 },
+      { words: [4, 5, 6], slot: 1 },
+      { words: [7], slot: 2 },
+    ]);
+  });
+
+  it('counts tolerated substitutions against fit so competing candidates resolve to the exact match', () => {
+    // Skip word 1 ([99]); words 2 and 3 share 3-unit prefix [10, 20, 30] and diverge on the 4th unit.
+    const exp: ExpectedWord[] = [
+      { index: 0, ids: [1, 2] },
+      { index: 1, ids: [99] },
+      { index: 2, ids: [10, 20, 30, 40] },
+      { index: 3, ids: [10, 20, 30, 50] },
+    ];
+    const t = makeTracker(exp);
+    t.hear([1, 2]);
+    // 3-unit prefix [10, 20, 30] misses word 1 and spawns both candidates (words 2 and 3) at the same heardStart.
+    expect(t.hear([10, 20, 30])).toEqual([
+      { words: [0], slot: 0 },
+      { words: [2], slot: 1 },
+      { words: [3], slot: 2 },
+    ]);
+    // Hearing [50] matches word 3 exactly while word 2 spends a substitution on 50 -> word 3 wins.
+    expect(t.hear([50])).toEqual([
+      { words: [0], slot: 0 },
+      { words: [3], slot: 1 },
+    ]);
+    expect(t.state.active).toHaveLength(2);
+    expect(t.state.active[1].anchorUnit).toBe(7);
+  });
+
+  it('continues the same track across CTC insertions/glitches between contiguous words', () => {
+    const exp: ExpectedWord[] = [
+      { index: 0, ids: [10, 11, 12] },
+      { index: 1, ids: [20, 21, 22] },
+      { index: 2, ids: [30, 31, 32] },
+      { index: 3, ids: [40, 41, 42] },
+      { index: 4, ids: [50, 51, 52] },
+      { index: 5, ids: [60, 61, 62] },
+    ];
+    const t = makeTracker(exp);
+    // Words 0..1 cleanly, then CTC noise/insertion [99, 98], then words 2..3, then noise, then 4..5.
+    t.hear([10, 11, 12, 20, 21, 22]);
+    t.hear([99, 98, 97, 96, 95, 30, 31, 32, 40, 41, 42]);
+    const tracks = t.hear([99, 98, 97, 96, 95, 50, 51, 52, 60, 61, 62]);
+    expect(tracks).toEqual([{ words: [0, 1, 2, 3, 4, 5], slot: 0 }]);
   });
 });

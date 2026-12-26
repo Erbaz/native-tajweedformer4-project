@@ -71,6 +71,7 @@ export function useRecitation(
         // ends live tracking so the post-take flagged rendering takes over.
         if (onTake.isFinal) {
           trackerRef.current = initialTrackerState();
+          expectedRef.current = null;
           setTracks([]);
           return;
         }
@@ -86,6 +87,7 @@ export function useRecitation(
       handleReference,
       onError => {
         trackerRef.current = initialTrackerState();
+        expectedRef.current = null;
         setTracks([]);
         setStatus('error');
         setScoring(false);
@@ -99,6 +101,7 @@ export function useRecitation(
       // The take is over the moment this event arrives: hand the controls back
       // at once, then score with the loader visible while the UI stays live.
       trackerRef.current = initialTrackerState();
+      expectedRef.current = null;
       setTracks([]);
       setStatus('idle');
       setScoring(true);

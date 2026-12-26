@@ -1,16 +1,14 @@
 /**
- * Multi-track word highlighter (docs/word-tracker-plan.md, section 3), driven by
- * the SDK's decoded unit stream rather than `decoded.words` (live CTC often emits
- * no word bars, so `decoded.words` can be one word spanning the whole take).
+ * Simplified multi-track word highlighter, driven by the SDK's decoded unit
+ * stream rather than `decoded.words` (live CTC often emits no word bars).
  *
- * A track is one hypothesis of where in the expected unit sequence the reciter
- * currently is; it highlights its **whole traversed word sequence**, not just
- * the current word. Tracks persist across breaks and out-of-order recitation:
- * a later track is removed only when its sequence is a subsequence of an
- * earlier track's sequence, in which case the earlier track is refocused.
- * This is position-following only: it never marks anything right or wrong.
+ * State is split into two simple parts:
+ * - `saved`: immutable word sequences from earlier recited sections.
+ * - `active`: live hypotheses following current audio. An active track that
+ *   stalls (`misses >= TENTATIVE_MISS_LIMIT`) is frozen into `saved` if it
+ *   covered at least `MIN_CONFIRM_WORDS` words, or dropped as a false start.
  *
- * Pure reducer: no React, no SDK imports.
+ * Position-following only: no React, no SDK imports, no judgements.
  */
 import {
   MATCH_TOLERANCE,
@@ -18,54 +16,50 @@ import {
   type ExpectedWord,
 } from './wordMatch';
 
-export type Track = {
+export type ActiveTrack = {
   id: number;
-  /** Expected unit index this track started at. */
   anchorUnit: number;
-  /** Expected unit index the track expects to hear next. */
   unitCursor: number;
-  /** Expected word last reached; the end of this track's sequence. */
   highlight: number | null;
-  /** Expected word indices consumed, in order (this track's sequence). */
-  history: number[];
-  /** Substitutions spent inside the current expected word. */
+  words: number[];
   wordMistakes: number;
-  /** Consecutive settled units that fitted nowhere on this track. */
   misses: number;
-  /** Settled heard-unit index where this track began (for competition grouping). */
   heardStart: number;
-  /** Cumulative settled units this track could not explain (its fit over the take). */
   totalMisses: number;
 };
 
 export type TrackerState = {
-  tracks: Track[];
-  /** How many leading heard units have been consumed (settled only). */
+  /** Confirmed word sequences from earlier in the take (immutable). */
+  saved: number[][];
+  /** Live hypotheses following current audio. */
+  active: ActiveTrack[];
+  /** How many leading settled heard units have been consumed. */
   consumedUnits: number;
   nextId: number;
 };
 
-/** One live hypothesis: all expected words it traverses, in its color slot. */
+/** One live highlightable sequence and its color slot. */
 export type RenderedTrack = { words: number[]; slot: number };
 
-/** Longest recent heard unit window used to find an occurrence to anchor at. */
 export const MAX_ANCHOR_WINDOW = 6;
-/** Cumulative-miss advantage needed for one competing track to win. */
-export const RESOLVE_MISS_MARGIN = 1;
-/** Maximum competing candidate tracks spawned on the same heard unit. */
 export const MAX_CANDIDATES = 3;
+export const RESOLVE_MISS_MARGIN = 1;
+export const MIN_CONFIRM_WORDS = 2;
+export const MIN_CONFIRM_UNITS = 6;
+export const TENTATIVE_MISS_LIMIT = 5;
 
 type ExpectedIndex = {
   units: number[];
-  /** Expected unit index -> expected word index. */
   unitWord: number[];
-  /** Expected word index -> exclusive end unit index. */
   wordEnd: number[];
-  /** Longest expected word, in units. */
   maxWordLength: number;
 };
 
+const expectedIndexCache = new WeakMap<readonly ExpectedWord[], ExpectedIndex>();
+
 function indexExpected(expected: readonly ExpectedWord[]): ExpectedIndex {
+  const cached = expectedIndexCache.get(expected);
+  if (cached) return cached;
   const units: number[] = [];
   const unitWord: number[] = [];
   const wordEnd: number[] = [];
@@ -78,21 +72,22 @@ function indexExpected(expected: readonly ExpectedWord[]): ExpectedIndex {
     wordEnd.push(units.length);
     maxWordLength = Math.max(maxWordLength, word.ids.length);
   });
-  return { units, unitWord, wordEnd, maxWordLength };
+  const built = { units, unitWord, wordEnd, maxWordLength };
+  expectedIndexCache.set(expected, built);
+  return built;
 }
 
-/** Substitutions tolerated inside a word, matching the 0.7 position heuristic. */
 function allowedMistakes(wordLength: number): number {
   return Math.max(0, Math.floor(wordLength * (1 - MATCH_TOLERANCE) + 1e-9));
 }
 
 export function initialTrackerState(): TrackerState {
-  return { tracks: [], consumedUnits: 0, nextId: 1 };
+  return { saved: [], active: [], consumedUnits: 0, nextId: 1 };
 }
 
 /**
- * Feed one chunk's cumulative heard units. Newly settled units are consumed;
- * the unsettled tail only previews highlights and is never consumed.
+ * Feed one chunk's cumulative heard units. Newly settled units advance the
+ * tracker; the unsettled tail only previews the next word.
  */
 export function feedChunk(
   state: TrackerState,
@@ -116,7 +111,6 @@ export function feedChunk(
   return { state: next, tracks: renderTracks(next, preview, idx) };
 }
 
-/** The plan's rules for one settled heard unit. */
 function processUnit(
   state: TrackerState,
   allUnits: readonly number[],
@@ -124,108 +118,156 @@ function processUnit(
   idx: ExpectedIndex,
 ): TrackerState {
   const u = allUnits[at];
-  const tracks = state.tracks.map(cloneTrack);
+  const saved = state.saved.map(seq => [...seq]);
+  const active = state.active.map(t => ({ ...t, words: [...t.words] }));
   const took = new Set<number>();
 
-  // 1. Consume: exact unit, one-unit deletion within a word, or a substitution
-  // within the current expected word's tolerance budget.
-  for (const t of tracks) {
+  // 1. Consume on active tracks.
+  for (const t of active) {
     const c = t.unitCursor;
+    const prevWord = t.highlight;
     const word = idx.unitWord[Math.min(c, idx.units.length - 1)];
     const wordLength =
       word == null ? 0 : idx.wordEnd[word] - (word > 0 ? idx.wordEnd[word - 1] : 0);
     const exact = c < idx.units.length && u === idx.units[c];
-    // A dropped unit is only tolerated inside the same expected word; skipping
-    // a whole word is a break that must spawn another track.
     const deletion =
       c + 1 < idx.units.length &&
       idx.unitWord[c] === idx.unitWord[c + 1] &&
       u === idx.units[c + 1];
-    const substitution = c < idx.units.length && t.wordMistakes < allowedMistakes(wordLength);
+    const mistakesInWord = word === prevWord ? t.wordMistakes : 0;
+    const substitution =
+      !exact && !deletion && c < idx.units.length && mistakesInWord < allowedMistakes(wordLength);
     if (!exact && !deletion && !substitution) continue;
+
     t.unitCursor = exact ? c + 1 : deletion ? c + 2 : c + 1;
     t.misses = 0;
-    t.wordMistakes = exact || deletion ? 0 : t.wordMistakes + 1;
+    if (substitution) {
+      t.totalMisses += 1;
+      t.wordMistakes = mistakesInWord + 1;
+    } else {
+      t.wordMistakes = word === prevWord ? mistakesInWord : 0;
+    }
     recordWord(t, t.unitCursor, idx);
     took.add(t.id);
   }
 
-  // 2. A missed unit is never rewritten into a prior track: saved sequences
-  // stay intact, and a repeat from another place gets its own candidate track.
-
-  for (const t of tracks) {
+  for (const t of active) {
     if (!took.has(t.id)) {
       t.misses += 1;
       t.totalMisses += 1;
     }
   }
 
-  // 3. Spawn: nobody took the unit; anchor candidate tracks at the matching
-  // occurrences at or after the stalled tracks' cursors (so skipped words stay
-  // unhighlighted and prior tracks stay saved). Distinctive windows can spawn
-  // several competing candidates on the same heard unit.
-  const minCursor = tracks.length > 0 ? Math.min(...tracks.map(t => t.unitCursor)) : 0;
-  const spawnCandidate = findSpawn(allUnits, at, idx, minCursor);
+  // 2. Spawn if no active track consumed `u`.
   let nextId = state.nextId;
-  if (took.size === 0 && spawnCandidate !== null) {
-    for (const start of spawnCandidate.starts) {
-      const track: Track = {
-        id: nextId++,
-        anchorUnit: start,
-        unitCursor: start,
-        highlight: null,
-        history: [],
-        wordMistakes: 0,
-        misses: 0,
-        heardStart: at,
-        totalMisses: 0,
-      };
-      reanchor(track, start, spawnCandidate.matched, idx);
-      tracks.push(track);
+  if (took.size === 0) {
+    const forwardCursor =
+      active.length > 0 ? Math.max(...active.map(t => t.unitCursor)) : 0;
+    const spawn = findSpawn(allUnits, at, idx, forwardCursor);
+    if (spawn !== null) {
+      for (const start of spawn.starts) {
+        const firstWord = idx.unitWord[start];
+        const nextCursor = Math.min(start + spawn.matched, idx.units.length);
+
+        // If this match begins right at the next word after a stalled
+        // existing track (e.g. after a CTC insertion/deletion
+        // desynchronized the cursor), continue that track instead of
+        // splitting a contiguous sequence into multiple colored tracks.
+        const contActive = active.find(
+          t =>
+            t.misses > 0 &&
+            t.words.length > 0 &&
+            t.words[t.words.length - 1] + 1 === firstWord,
+        );
+        if (contActive) {
+          contActive.unitCursor = nextCursor;
+          contActive.misses = 0;
+          contActive.wordMistakes = 0;
+          for (let pos = start; pos < nextCursor; pos++) {
+            recordWord(contActive, pos + 1, idx);
+          }
+          continue;
+        }
+
+        const savedIdx = saved.findIndex(
+          s => s.length > 0 && s[s.length - 1] + 1 === firstWord,
+        );
+        if (savedIdx >= 0) {
+          const resumedWords = saved.splice(savedIdx, 1)[0];
+          const track: ActiveTrack = {
+            id: nextId++,
+            anchorUnit: start,
+            unitCursor: nextCursor,
+            highlight: resumedWords[resumedWords.length - 1],
+            words: resumedWords,
+            wordMistakes: 0,
+            misses: 0,
+            heardStart: at,
+            totalMisses: 0,
+          };
+          for (let pos = start; pos < nextCursor; pos++) {
+            recordWord(track, pos + 1, idx);
+          }
+          active.push(track);
+          continue;
+        }
+
+        const track: ActiveTrack = {
+          id: nextId++,
+          anchorUnit: start,
+          unitCursor: nextCursor,
+          highlight: null,
+          words: [],
+          wordMistakes: 0,
+          misses: 0,
+          heardStart: at,
+          totalMisses: 0,
+        };
+        for (let pos = start; pos < track.unitCursor; pos++) {
+          recordWord(track, pos + 1, idx);
+        }
+        active.push(track);
+      }
     }
   }
 
-  // 4. Resolve intersecting tracks: subsequence containment, then best fit.
+  // 3. Resolve competing active candidates & retire stalled tracks.
+  const remaining = resolveActive(active, saved, idx);
   return {
-    tracks: resolveTracks(tracks),
+    saved,
+    active: remaining,
     consumedUnits: state.consumedUnits,
     nextId,
   };
 }
 
-/**
- * Candidate expected anchors for the longest short (<= 3 units) window ending
- * at `at`, at or after `minCursor`. A distinctive window can yield several
- * competing candidates; a single unit in a multi-unit ayah yields one. Falls
- * back to the last occurrence globally so a deliberate repeat back can still
- * anchor behind the stalled tracks.
- */
 function findSpawn(
   allUnits: readonly number[],
   at: number,
   idx: ExpectedIndex,
-  minCursor: number,
+  forwardCursor: number,
 ): { starts: number[]; matched: number } | null {
   const maxLen = Math.min(3, at + 1);
-  // A single phonetic unit is not distinctive in a multi-unit ayah; wait for a
-  // second unit before spawning a new forward track (take start is len 1).
-  const minLen = idx.maxWordLength > 1 && at > 0 ? Math.min(2, maxLen) : 1;
+  // In multi-unit ayahs, require at least 3 units after take start so common
+  // 2-unit prefixes (e.g. "wa-") do not spawn false candidates.
+  const minLen = idx.maxWordLength > 1 && at > 0 ? Math.min(3, maxLen) : 1;
+
   for (let len = maxLen; len >= minLen; len--) {
     const window = allUnits.slice(at - len + 1, at + 1);
     const all = occurrences(window, idx);
-    const forward = all.filter(p => p >= minCursor);
+    const forward = all.filter(p => p >= forwardCursor);
     if (forward.length > 0) {
       const distinctive = len > 1 || idx.maxWordLength === 1;
-      return {
-        starts: distinctive ? forward.slice(0, MAX_CANDIDATES) : [forward[0]],
-        matched: len,
-      };
+      // Prefer the latest occurrences when capped so end-of-ayah skips are kept.
+      const picked = distinctive ? forward.slice(-MAX_CANDIDATES) : [forward[0]];
+      return { starts: picked, matched: len };
     }
-    if (minCursor === 0 && all.length > 0) {
+    if (forwardCursor === 0 && all.length > 0) {
       return { starts: [all[0]], matched: len };
     }
   }
-  // Backtrack behind a stalled cursor (case 1): last occurrence of a short window.
+
+  // Backtrack behind active cursors: last occurrence of the window.
   for (let len = minLen; len <= maxLen; len++) {
     const window = allUnits.slice(at - len + 1, at + 1);
     const all = occurrences(window, idx);
@@ -234,7 +276,57 @@ function findSpawn(
   return null;
 }
 
-/** All start positions of `heard` in the expected units at or above tolerance. */
+function resolveActive(
+  active: ActiveTrack[],
+  saved: number[][],
+  idx: ExpectedIndex,
+): ActiveTrack[] {
+  const sorted = [...active].sort((a, b) => a.id - b.id);
+
+  // Drop `heardStart` siblings that fall behind on cumulative fit.
+  const dropFit = new Set<number>();
+  for (const a of sorted) {
+    for (const b of sorted) {
+      if (a.id === b.id) continue;
+      if (a.heardStart !== b.heardStart || a.anchorUnit === b.anchorUnit) continue;
+      if (b.totalMisses >= a.totalMisses + RESOLVE_MISS_MARGIN) dropFit.add(b.id);
+    }
+  }
+  const afterFit = sorted.filter(t => !dropFit.has(t.id));
+
+  const groupCounts = new Map<number, number>();
+  for (const t of afterFit) {
+    groupCounts.set(t.heardStart, (groupCounts.get(t.heardStart) ?? 0) + 1);
+  }
+
+  const kept: ActiveTrack[] = [];
+  for (const t of afterFit) {
+    const hasSiblings = (groupCounts.get(t.heardStart) ?? 0) > 1;
+    // Drop redundant subsequence tracks once they have no unresolved siblings.
+    if (
+      !hasSiblings &&
+      (saved.some(s => isSubsequence(t.words, s)) ||
+        kept.some(e => isSubsequence(t.words, e.words)))
+    ) {
+      continue;
+    }
+    // Retire stalled tracks: freeze confirmed sections into `saved`, drop false starts.
+    // Requiring both word count and unit span prevents a 2-unit match straddling
+    // a word boundary from freezing as a confirmed section.
+    if (t.misses >= TENTATIVE_MISS_LIMIT) {
+      const confirmed =
+        t.words.length >= MIN_CONFIRM_WORDS &&
+        (idx.maxWordLength === 1 || t.unitCursor - t.anchorUnit >= MIN_CONFIRM_UNITS);
+      if (confirmed) {
+        saved.push(t.words);
+      }
+      continue;
+    }
+    kept.push(t);
+  }
+  return kept;
+}
+
 function occurrences(heard: readonly number[], idx: ExpectedIndex): number[] {
   const out: number[] = [];
   for (let p = 0; p + heard.length <= idx.units.length; p++) {
@@ -245,7 +337,6 @@ function occurrences(heard: readonly number[], idx: ExpectedIndex): number[] {
   return out;
 }
 
-/** Last occurrence of `heard` in the expected units at or above tolerance. */
 function bestOccurrence(
   heard: readonly number[],
   idx: ExpectedIndex,
@@ -265,26 +356,14 @@ function bestOccurrence(
   return best;
 }
 
-/** Move a track's anchor, cursor, history and highlight to an occurrence. */
-function reanchor(t: Track, start: number, matched: number, idx: ExpectedIndex) {
-  t.anchorUnit = start;
-  t.unitCursor = Math.min(start + matched, idx.units.length);
-  t.history = [];
-  t.highlight = null;
-  t.wordMistakes = 0;
-  t.misses = 0;
-  for (let u = start; u < t.unitCursor; u++) recordWord(t, u + 1, idx);
-}
-
-function recordWord(t: Track, unitEnd: number, idx: ExpectedIndex) {
+function recordWord(t: ActiveTrack, unitEnd: number, idx: ExpectedIndex) {
   if (unitEnd === 0) return;
   const word = idx.unitWord[Math.min(unitEnd, idx.units.length) - 1];
   if (word == null || word === t.highlight) return;
-  t.history.push(word);
+  t.words.push(word);
   t.highlight = word;
 }
 
-/** `sub` is a subsequence of `sup` (both are ordered sequences of word indices). */
 function isSubsequence(sub: readonly number[], sup: readonly number[]): boolean {
   if (sub.length === 0) return false;
   let j = 0;
@@ -296,74 +375,49 @@ function isSubsequence(sub: readonly number[], sup: readonly number[]): boolean 
   return true;
 }
 
-/**
- * Resolve intersecting tracks in two ordered steps, on every settled unit:
- * 1. Containment: a later track whose sequence is a subsequence of an earlier
- *    track's sequence is removed and the earlier track is refocused.
- * 2. Fit: competing tracks (those that began on the same settled heard unit at
- *    different expected anchors) grow together while tied; once one explains
- *    `RESOLVE_MISS_MARGIN` more heard units than another, the worse-fitting
- *    track is dropped and the winner keeps its id and color.
- * Tracks that began on different heard units (e.g. after a skip) never compete
- * on fit — both stay highlighted.
- */
-function resolveTracks(tracks: Track[]): Track[] {
-  const kept: Track[] = [];
-  for (const t of [...tracks].sort((a, b) => a.id - b.id)) {
-    // Refocus by removing the contained rival only — never copy its words or
-    // cursor into the prior track.
-    if (kept.some(e => isSubsequence(t.history, e.history))) continue;
-    kept.push(t);
-  }
-  const drop = new Set<number>();
-  for (const a of kept) {
-    for (const b of kept) {
-      if (a.id === b.id) continue;
-      // Competing hypotheses: same heard starting unit, different expected anchor.
-      if (a.heardStart !== b.heardStart || a.anchorUnit === b.anchorUnit) continue;
-      if (b.totalMisses >= a.totalMisses + RESOLVE_MISS_MARGIN) drop.add(b.id);
-    }
-  }
-  return kept.filter(t => !drop.has(t.id));
-}
-
-function cloneTrack(t: Track): Track {
-  return { ...t, history: [...t.history] };
-}
-
-/** Live tracks in slot order, each highlighting its whole traversed sequence. */
 function renderTracks(
   state: TrackerState,
   preview: readonly number[] | null,
   idx: ExpectedIndex,
 ): RenderedTrack[] {
-  const live = [...state.tracks].sort((a, b) => a.id - b.id);
-  const out: RenderedTrack[] = [];
-  let provisional: number[] | null = null;
-  for (const t of live) {
-    const words = [...t.history];
-    if (preview !== null && preview.length > 0) {
-      const tail = preview.slice(0, MAX_ANCHOR_WINDOW);
+  const out: RenderedTrack[] = state.saved.map((words, slot) => ({
+    words: [...words],
+    slot,
+  }));
+
+  const tail =
+    preview !== null && preview.length > 0
+      ? preview.slice(0, MAX_ANCHOR_WINDOW)
+      : null;
+  let anyMatchedAtCursor = false;
+
+  for (const t of [...state.active].sort((a, b) => a.id - b.id)) {
+    const words = [...t.words];
+    if (tail !== null) {
       const near = bestOccurrenceNear(tail, idx, t.unitCursor);
       if (near !== null && near.start === t.unitCursor) {
-        const word = idx.unitWord[Math.min(near.start + near.matched, idx.units.length) - 1];
+        anyMatchedAtCursor = true;
+        const word =
+          idx.unitWord[Math.min(near.start + near.matched, idx.units.length) - 1];
         if (word != null && !words.includes(word)) words.push(word);
-      } else if (provisional === null) {
-        const occurrence = near ?? bestOccurrence(tail, idx);
-        if (occurrence !== null) {
-          provisional = [
-            idx.unitWord[Math.min(occurrence.start + occurrence.matched, idx.units.length) - 1],
-          ];
-        }
       }
     }
     out.push({ words, slot: out.length });
   }
-  if (provisional !== null) out.push({ words: provisional, slot: out.length });
+
+  if (tail !== null && !anyMatchedAtCursor) {
+    const occurrence = bestOccurrence(tail, idx);
+    if (occurrence !== null) {
+      const word =
+        idx.unitWord[
+        Math.min(occurrence.start + occurrence.matched, idx.units.length) - 1
+        ];
+      if (word != null) out.push({ words: [word], slot: out.length });
+    }
+  }
   return out;
 }
 
-/** Best occurrence of `heard` starting within a small window of `near`. */
 function bestOccurrenceNear(
   heard: readonly number[],
   idx: ExpectedIndex,
