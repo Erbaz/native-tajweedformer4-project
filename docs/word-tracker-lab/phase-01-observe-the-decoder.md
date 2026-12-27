@@ -16,14 +16,14 @@ console.log('[chunk]', JSON.stringify(payload));
 ```
 
 Run the app (`npm run android`), select a **short** ayah — 112:1
-(*qul huwa llāhu aḥad*) — press Recite, recite it, press Stop.
+(_qul huwa llāhu aḥad_) — press Recite, recite it, press Stop.
 
 ## What to read in the log
 
 Each chunk prints one JSON object. Read them **in order** and answer:
 
 1. **Tokens.** Each chunk carries `tokens`: a list of `{id, name, firstMs,
-   lastMs, confidence}`. The list grows chunk by chunk — it is *cumulative*,
+lastMs, confidence}`. The list grows chunk by chunk — it is _cumulative_,
    the whole take so far, not just the new sound.
 2. **Ids.** Collect the distinct `id` values you see. Compare with the
    vocabulary in the SPEC. Do you see `0` (blank)? `1` (word bar)?
@@ -33,7 +33,7 @@ Each chunk prints one JSON object. Read them **in order** and answer:
    whole lab exists: live decoding does not give you word boundaries.)
 4. **`settled`.** Each chunk also carries `settled`: an integer. Watch it grow
    as you speak. Is it ever equal to `tokens.length`, or always behind?
-   The gap is the *provisional tail* — tokens the decoder may still rewrite
+   The gap is the _provisional tail_ — tokens the decoder may still rewrite
    (Fact 2). Watch the **last few tokens' `id`s change between chunks**; try
    speaking slowly and trailing off at the end of a word.
 5. **`isFinal`.** Which chunk has `isFinal: true`? What happens to `settled`
@@ -48,8 +48,8 @@ scale: still no word bars, `settled` still trails, one long unit stream.
 
 - A trace of ~5 consecutive chunks from your run (paste them in).
 - Your word-bar count for 112:1.
-- One sentence: *"Because the decoder emits ___ live, word boundaries must
-  come from ___ instead."*
+- One sentence: _"Because the decoder emits *** live, word boundaries must
+  come from *** instead."_
 
 ## Cleanup
 
@@ -61,3 +61,8 @@ Leave the `console.log` in for now — the next phases keep using it.
   word boundaries?
 - What is the difference between the settled prefix and the provisional tail,
   and which one is it safe to make decisions on?
+
+## My Answers
+
+1. We can't use decoded.words because there is nothing that suggests where a word starts or ends. But we can use it if we can extract words by reference no?
+2. No idea

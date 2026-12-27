@@ -35,6 +35,11 @@ export const nativeRecognitionService: RecognitionService = {
     }
     const emitter = new NativeEventEmitter(NativeModules.TajweedRecognition);
     const chunkSubscription = emitter.addListener('TajweedChunk', payload => {
+      console.log(
+        'TajweedChunk event received at',
+        new Date().toISOString(),
+        payload,
+      );
       onTake(mapDecodedToView(payload as DecodedChunk));
     });
     const errorSubscription = emitter.addListener('TajweedError', payload => {
